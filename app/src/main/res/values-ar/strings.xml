@@ -1,0 +1,34 @@
+<resources>
+    <string name="app_name">GN Downloader</string>
+    <string name="app_header_title">مدير تنزيلات GN</string>
+    <string name="nav_discover">اكتشف</string>
+    <string name="nav_queue">التنزيلات</string>
+    <string name="nav_browser">المتصفح</string>
+    <string name="nav_studio">الاستوديو</string>
+    <string name="nav_settings">الإعدادات</string>
+
+    <string name="queue_empty_title">لا توجد تنزيلات نشطة</string>
+    <string name="queue_empty_subtitle">أضف رابطاً مباشراً أو التقط الفيديو من المتصفح المدمج لبدء التنزيل متعدد الأجزاء.</string>
+    <string name="add_download">تنزيل جديد</string>
+    <string name="probe_url">فحص الرابط</string>
+    <string name="start_download">بدء التنزيل</string>
+
+    <string name="filter_all">الكل</string>
+    <string name="filter_active">نشط</string>
+    <string name="filter_paused">متوقف</string>
+    <string name="filter_completed">مكتمل</string>
+    <string name="filter_failed">فشل</string>
+
+    <string name="browser_url_hint">أدخل رابطاً أو ابحث في الويب</string>
+    <string name="detected_media_title">الوسائط المكتشفة</string>
+    <string name="studio_title">استوديو الوسائط المحلي</string>
+    <string name="studio_inspect">فحص المسارات</string>
+    <string name="studio_mux_av">دمج الفيديو والصوت (.mp4)</string>
+
+    <string name="settings_title">إعدادات التطبيق والمحرك</string>
+    <string name="settings_appearance">المظهر والسمة</string>
+    <string name="settings_language">اللغة والمنطقة</string>
+    <string name="settings_playback">المعاينة والمشغل</string>
+    <string name="settings_engine">محرك التنزيل</string>
+    <string name="settings_storage">التخزين والصيانة</string>
+</resources>

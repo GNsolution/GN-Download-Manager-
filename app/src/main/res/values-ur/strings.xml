@@ -1,0 +1,34 @@
+<resources>
+    <string name="app_name">GN Downloader</string>
+    <string name="app_header_title">GN ڈاؤن لوڈ مینیجر</string>
+    <string name="nav_discover">دریافت</string>
+    <string name="nav_queue">قطار</string>
+    <string name="nav_browser">براؤزر</string>
+    <string name="nav_studio">اسٹوڈیو</string>
+    <string name="nav_settings">ترتیبات</string>
+
+    <string name="queue_empty_title">کوئی فعال ڈاؤن لوڈ نہیں</string>
+    <string name="queue_empty_subtitle">ملٹی سیگمنٹ ڈاؤن لوڈ شروع کرنے کے لیے براہِ راست لنک شامل کریں یا بلٹ ان براؤزر سے ویڈیو پکڑیں۔</string>
+    <string name="add_download">نیا ڈاؤن لوڈ</string>
+    <string name="probe_url">لنک چیک کریں</string>
+    <string name="start_download">ڈاؤن لوڈ شروع کریں</string>
+
+    <string name="filter_all">سب</string>
+    <string name="filter_active">فعال</string>
+    <string name="filter_paused">رکا ہوا</string>
+    <string name="filter_completed">مکمل</string>
+    <string name="filter_failed">ناکام</string>
+
+    <string name="browser_url_hint">URL درج کریں یا ویب تلاش کریں</string>
+    <string name="detected_media_title">ملنے والے اسٹریمس</string>
+    <string name="studio_title">آن ڈیوائس میڈیا اسٹوڈیو</string>
+    <string name="studio_inspect">ٹریک چیک کریں</string>
+    <string name="studio_mux_av">ویڈیو + آڈیو مکس (.mp4)</string>
+
+    <string name="settings_title">ایپ اور انجن ترتیبات</string>
+    <string name="settings_appearance">تھیم اور ظاہری شکل</string>
+    <string name="settings_language">زبان اور علاقہ</string>
+    <string name="settings_playback">لائیو پیش نظارہ اور پلیئر</string>
+    <string name="settings_engine">ڈاؤن لوڈ انجن</string>
+    <string name="settings_storage">اسٹوریج اور دیکھ بھال</string>
+</resources>

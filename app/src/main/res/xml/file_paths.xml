@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="downloads_internal" path="downloads/" />
+    <files-path name="media_outputs" path="media_studio/" />
+    <external-files-path name="external_downloads" path="Download/" />
+    <cache-path name="shared_cache" path="." />
+</paths>

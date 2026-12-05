@@ -1,0 +1,6 @@
+{
+  "name": "GN Downloader",
+  "description": "Native Android multi-segment download manager with WebView video sniffer, SQLite task recovery, and on-device MediaMuxer processing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
