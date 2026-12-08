@@ -16,7 +16,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SniffedMediaEntity::class,
         MediaJobEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(GnTypeConverters::class)
@@ -38,13 +38,20 @@ abstract class GnDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN sourcePageUrl TEXT")
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN preferredHeight INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): GnDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     GnDatabase::class.java,
                     "gn_downloader.db"
-                ).addMigrations(MIGRATION_1_2)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .build()
                     .also { instance = it }

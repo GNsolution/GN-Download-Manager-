@@ -7,6 +7,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -15,6 +16,8 @@ import org.xml.sax.InputSource
 import java.io.StringReader
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.xml.parsers.DocumentBuilderFactory
 
 private data class PublicYouTubeChannel(
@@ -27,32 +30,59 @@ private data class PublicYouTubeChannel(
 class YouTubePublicFeedProvider(
     private val client: OkHttpClient = DownloadProber.defaultOkHttpClient()
 ) {
+    private val feedClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
+        .build()
     private val channelCache = ConcurrentHashMap<String, Pair<Long, List<DiscoverMediaItem>>>()
+    private val refreshSeed = AtomicInteger(((System.currentTimeMillis() / 1000L) % 97L).toInt().coerceAtLeast(0))
+
+    fun instantFallbackRecommendations(
+        category: DiscoverCategory,
+        searchQuery: String = "",
+        interestProfile: InterestProfile = InterestProfile(),
+        limit: Int = 12
+    ): List<DiscoverMediaItem> {
+        val pool = fallbackRecommendations()
+        return filterAndRankItems(
+            pool = pool,
+            trimmedQuery = searchQuery.trim(),
+            interestProfile = interestProfile,
+            limit = limit
+        )
+    }
 
     suspend fun fetchRecommendations(
         category: DiscoverCategory,
         searchQuery: String,
         interestProfile: InterestProfile,
-        limit: Int = 12
+        limit: Int = 12,
+        forceRefresh: Boolean = false
     ): List<DiscoverMediaItem> = withContext(Dispatchers.IO) {
         val trimmedQuery = searchQuery.trim()
-        val selectedChannels = selectChannels(category, trimmedQuery, interestProfile)
+        val rotationSeq = if (forceRefresh) refreshSeed.incrementAndGet() else refreshSeed.get()
+        val selectedChannels = selectChannels(category, trimmedQuery, interestProfile, rotationSeq)
 
-        val (liveSearchResults, channelResults) = coroutineScope {
-            val searchDeferred = async {
-                if (trimmedQuery.isNotBlank()) {
-                    runCatching { searchYouTubePublic(trimmedQuery, limit) }.getOrDefault(emptyList())
-                } else emptyList()
+        val (liveSearchResults, channelResults) = withTimeoutOrNull(9_500L) {
+            coroutineScope {
+                val searchDeferred = async {
+                    if (trimmedQuery.isNotBlank()) {
+                        runCatching { searchYouTubePublic(trimmedQuery, limit) }.getOrDefault(emptyList())
+                    } else emptyList()
+                }
+                val channelsDeferred = async {
+                    val perChannel = selectedChannels.map { channel ->
+                        async {
+                            runCatching { fetchChannelFeed(channel, forceRefresh = forceRefresh) }
+                                .getOrDefault(emptyList())
+                        }
+                    }.awaitAll()
+                    interleaveChannelLists(perChannel, rotationSeq)
+                }
+                searchDeferred.await() to channelsDeferred.await()
             }
-            val channelsDeferred = async {
-                selectedChannels.map { channel ->
-                    async {
-                        runCatching { fetchChannelFeed(channel) }.getOrDefault(emptyList())
-                    }
-                }.awaitAll().flatten()
-            }
-            searchDeferred.await() to channelsDeferred.await()
-        }
+        } ?: (emptyList<DiscoverMediaItem>() to emptyList())
 
         if (trimmedQuery.isNotBlank() && liveSearchResults.isNotEmpty()) {
             val tokens = trimmedQuery.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
@@ -67,8 +97,48 @@ class YouTubePublicFeedProvider(
                 .take(limit)
         }
 
-        val pool = if (channelResults.isNotEmpty()) channelResults else fallbackRecommendations()
+        val pool = if (channelResults.isNotEmpty()) channelResults else rotateList(fallbackRecommendations(), rotationSeq)
+        filterAndRankItems(
+            pool = pool,
+            trimmedQuery = trimmedQuery,
+            interestProfile = interestProfile,
+            limit = limit
+        )
+    }
 
+    private fun interleaveChannelLists(
+        lists: List<List<DiscoverMediaItem>>,
+        rotationSeq: Int
+    ): List<DiscoverMediaItem> {
+        val valid = lists.filter { it.isNotEmpty() }
+        if (valid.isEmpty()) return emptyList()
+        val rotatedLists = valid.mapIndexed { idx, items ->
+            val shift = if (items.size > 1 && rotationSeq > 0) (rotationSeq + idx) % minOf(items.size, 3) else 0
+            rotateList(items, shift)
+        }
+        val maxSize = rotatedLists.maxOf { it.size }
+        return buildList {
+            for (i in 0 until maxSize) {
+                for (chList in rotatedLists) {
+                    if (i < chList.size) add(chList[i])
+                }
+            }
+        }
+    }
+
+    private fun <T> rotateList(list: List<T>, offset: Int): List<T> {
+        if (list.size <= 1) return list
+        val norm = ((offset % list.size) + list.size) % list.size
+        if (norm == 0) return list
+        return list.drop(norm) + list.take(norm)
+    }
+
+    private fun filterAndRankItems(
+        pool: List<DiscoverMediaItem>,
+        trimmedQuery: String,
+        interestProfile: InterestProfile,
+        limit: Int
+    ): List<DiscoverMediaItem> {
         val filtered = if (trimmedQuery.isNotBlank()) {
             val tokens = trimmedQuery.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
             val matched = pool.filter { item ->
@@ -91,7 +161,7 @@ class YouTubePublicFeedProvider(
             pool
         }
 
-        filtered.distinctBy { it.youtubeVideoId ?: it.id }.take(limit)
+        return filtered.distinctBy { it.youtubeVideoId ?: it.id }.take(limit)
     }
 
     private fun searchYouTubePublic(query: String, limit: Int): List<DiscoverMediaItem> {
@@ -106,7 +176,7 @@ class YouTubePublicFeedProvider(
             .header("Accept", "text/html,application/xhtml+xml")
             .build()
 
-        val html = client.newCall(req).execute().use { resp ->
+        val html = feedClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return emptyList()
             resp.body?.string().orEmpty()
         }
@@ -117,27 +187,34 @@ class YouTubePublicFeedProvider(
     private fun selectChannels(
         category: DiscoverCategory,
         searchQuery: String,
-        interestProfile: InterestProfile
+        interestProfile: InterestProfile,
+        rotationSeq: Int = 0
     ): List<PublicYouTubeChannel> {
         val q = (searchQuery + " " + interestProfile.topKeywords.joinToString(" ")).lowercase()
+        val rotatedAll = rotateList(PUBLIC_CHANNELS, rotationSeq)
         return when {
             category == DiscoverCategory.MUSIC || category == DiscoverCategory.AUDIO ||
                 q.contains("music") || q.contains("song") || q.contains("audio") || q.contains("mix") ->
-                PUBLIC_CHANNELS.filter { it.isMusic } + PUBLIC_CHANNELS.filterNot { it.isMusic }.take(2)
+                rotatedAll.filter { it.isMusic } + rotatedAll.filterNot { it.isMusic }.take(2)
             category == DiscoverCategory.MOVIES || category == DiscoverCategory.CLIPS ||
                 q.contains("movie") || q.contains("film") || q.contains("animation") ->
-                PUBLIC_CHANNELS.filter { it.topicTag == "movies" || it.topicTag == "science" }.take(4)
+                rotatedAll.filter { it.topicTag == "movies" || it.topicTag == "science" || it.topicTag == "education" }.take(4)
             category == DiscoverCategory.YOUTUBE ->
-                PUBLIC_CHANNELS.take(5)
+                rotatedAll.take(6)
             else ->
-                PUBLIC_CHANNELS.take(4)
+                rotatedAll.take(5)
         }
     }
 
-    private fun fetchChannelFeed(channel: PublicYouTubeChannel): List<DiscoverMediaItem> {
+    private fun fetchChannelFeed(
+        channel: PublicYouTubeChannel,
+        forceRefresh: Boolean = false
+    ): List<DiscoverMediaItem> {
         val now = System.currentTimeMillis()
-        channelCache[channel.channelId]?.let { (ts, items) ->
-            if (now - ts < CACHE_TTL_MS && items.isNotEmpty()) return items
+        if (!forceRefresh) {
+            channelCache[channel.channelId]?.let { (ts, items) ->
+                if (now - ts < CACHE_TTL_MS && items.isNotEmpty()) return items
+            }
         }
 
         val feedUrl = "https://www.youtube.com/feeds/videos.xml?channel_id=${channel.channelId}"
@@ -147,7 +224,7 @@ class YouTubePublicFeedProvider(
             .header("Accept", "application/atom+xml, application/xml, text/xml")
             .build()
 
-        val xml = client.newCall(req).execute().use { resp ->
+        val xml = feedClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return emptyList()
             resp.body?.string().orEmpty()
         }
@@ -212,16 +289,18 @@ class YouTubePublicFeedProvider(
                             ?: "Public Video"
 
                         val thumbs = renderer.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
-                        val thumb = if (thumbs != null && thumbs.length() > 0) {
-                            thumbs.optJSONObject(thumbs.length() - 1)?.optString("url")
-                                ?.takeIf { it.startsWith("http") }
+                        val rawThumb = if (thumbs != null && thumbs.length() > 0) {
+                            thumbs.optJSONObject(thumbs.length() - 1)?.optString("url")?.trim()
                         } else null
+                        val thumb = rawThumb?.let { u ->
+                            if (u.startsWith("//")) "https:$u" else u
+                        }?.takeIf { it.startsWith("http") }
 
                         items += DiscoverMediaItem(
                             id = "yt_$videoId",
                             title = title,
                             creator = creator,
-                            thumbnailUrl = thumb ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                            thumbnailUrl = thumb ?: "https://i.ytimg.com/vi/$videoId/mqdefault.jpg",
                             durationLabel = duration,
                             viewsLabel = views,
                             mediaTypeLabel = "YOUTUBE",
@@ -282,8 +361,11 @@ class YouTubePublicFeedProvider(
 
                         val thumb = entry.getElementsByTagName("media:thumbnail")
                             .let { nodes -> (nodes.item(0) as? Element)?.getAttribute("url") }
+                            ?.trim()
+                            ?.let { u -> if (u.startsWith("//")) "https:$u" else u }
                             ?.takeIf { it.startsWith("http") }
-                            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                            ?.replace("/hqdefault.jpg", "/mqdefault.jpg")
+                            ?: "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
 
                         val viewsCount = entry.getElementsByTagName("media:statistics")
                             .let { nodes -> (nodes.item(0) as? Element)?.getAttribute("views")?.toLongOrNull() }
@@ -328,7 +410,7 @@ class YouTubePublicFeedProvider(
                 id = "yt_aqz-KE-bpKQ",
                 title = "Big Buck Bunny 60fps 4K — Blender Open Movie",
                 creator = "Blender Foundation",
-                thumbnailUrl = "https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg",
+                thumbnailUrl = "https://i.ytimg.com/vi/aqz-KE-bpKQ/mqdefault.jpg",
                 durationLabel = "NO SIGN-IN",
                 viewsLabel = "18M Views",
                 mediaTypeLabel = "YOUTUBE",
@@ -341,7 +423,7 @@ class YouTubePublicFeedProvider(
                 id = "yt_YE7VzlLtp-4",
                 title = "Big Buck Bunny Official Open Short Film",
                 creator = "Blender Foundation",
-                thumbnailUrl = "https://i.ytimg.com/vi/YE7VzlLtp-4/hqdefault.jpg",
+                thumbnailUrl = "https://i.ytimg.com/vi/YE7VzlLtp-4/mqdefault.jpg",
                 durationLabel = "NO SIGN-IN",
                 viewsLabel = "12M Views",
                 mediaTypeLabel = "YOUTUBE",
@@ -354,7 +436,7 @@ class YouTubePublicFeedProvider(
                 id = "yt_eRsGyueVLvQ",
                 title = "Sintel — Blender Open Movie Project",
                 creator = "Blender Foundation",
-                thumbnailUrl = "https://i.ytimg.com/vi/eRsGyueVLvQ/hqdefault.jpg",
+                thumbnailUrl = "https://i.ytimg.com/vi/eRsGyueVLvQ/mqdefault.jpg",
                 durationLabel = "NO SIGN-IN",
                 viewsLabel = "9.4M Views",
                 mediaTypeLabel = "YOUTUBE",
@@ -367,7 +449,7 @@ class YouTubePublicFeedProvider(
                 id = "yt_R6MlUcmOul8",
                 title = "Tears of Steel — Blender Sci-Fi Short",
                 creator = "Blender Foundation",
-                thumbnailUrl = "https://i.ytimg.com/vi/R6MlUcmOul8/hqdefault.jpg",
+                thumbnailUrl = "https://i.ytimg.com/vi/R6MlUcmOul8/mqdefault.jpg",
                 durationLabel = "NO SIGN-IN",
                 viewsLabel = "4.8M Views",
                 mediaTypeLabel = "YOUTUBE",

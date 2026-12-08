@@ -32,4 +32,11 @@
     <string name="settings_storage">Storage &amp; Maintenance</string>
     <string name="notif_channel_name">Active Downloads</string>
     <string name="notif_channel_desc">Shows live multi-segment download progress and recovery status</string>
+    <string name="engine_native_badge">C++ JNI</string>
+    <string name="engine_chromium_badge">CHROMIUM BRIDGE</string>
+    <string name="player_browser_stream_engine">BROWSER STREAM ENGINE</string>
+    <string name="browser_page_error_title">Page failed to load</string>
+    <string name="browser_retry">Retry</string>
+    <string name="browser_clean_mode">Clean HLS</string>
+    <string name="browser_play_capture">Play &amp; Capture</string>
 </resources>

@@ -306,7 +306,7 @@ class ExampleUnitTest {
         assertEquals("aqz-KE-bpKQ", item.youtubeVideoId)
         assertEquals("Big Buck Bunny 60fps 4K", item.title)
         assertEquals("Blender Foundation", item.creator)
-        assertEquals("https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg", item.thumbnailUrl)
+        assertEquals("https://i.ytimg.com/vi/aqz-KE-bpKQ/mqdefault.jpg", item.thumbnailUrl)
         assertEquals("18.5M Views", item.viewsLabel)
         assertEquals("NO SIGN-IN", item.durationLabel)
     }
@@ -466,5 +466,382 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun `sniffer matcher detects youtube itag heights and adaptive audio tracks`() {
+        val ytVideo1080 = "https://rr3---sn-4g5ednsd.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4&range=0-65535"
+        val ytAudio140 = "https://rr3---sn-4g5ednsd.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4"
+        val redditAudio = "https://v.redd.it/abc123/DASH_AUDIO_128.mp4"
+
+        assertTrue(SnifferUrlMatcher.isMediaCandidate(ytVideo1080))
+        assertTrue(SnifferUrlMatcher.isAdaptiveYouTubeVideo(ytVideo1080))
+        assertEquals(1080, SnifferUrlMatcher.inferHeight(ytVideo1080))
+        assertEquals("1080P", SnifferUrlMatcher.inferQualityLabel(ytVideo1080, "video/mp4"))
+
+        assertTrue(SnifferUrlMatcher.isMediaCandidate(ytAudio140))
+        assertTrue(SnifferUrlMatcher.isAdaptiveAudioTrack(ytAudio140, "audio/mp4"))
+        assertFalse(SnifferUrlMatcher.isAdaptiveYouTubeVideo(ytAudio140))
+
+        assertTrue(SnifferUrlMatcher.isAdaptiveAudioTrack(redditAudio, "audio/mp4"))
+    }
+
+    @Test
+    fun `youtube extractor parses innertube config visitor data and sts from html`() {
+        val sampleHtml = """
+            <script>ytcfg.set({"INNERTUBE_API_KEY":"AIzaSyDummyKeyValue1234567890","VISITOR_DATA":"Cgt12345_AbCdEf","STS":20145});</script>
+        """.trimIndent()
+        val cfg = com.example.data.feed.YouTubePublicStreamExtractor.parseClientConfigFromHtml(sampleHtml)
+        assertTrue(cfg != null)
+        assertEquals("AIzaSyDummyKeyValue1234567890", cfg!!.apiKey)
+        assertEquals("Cgt12345_AbCdEf", cfg.visitorData)
+        assertEquals(20145, cfg.sts)
+    }
+
+    @Test
+    fun `media link resolver pairs sniffed adaptive video and audio and strips mismatched cdn origin headers`() =
+        kotlinx.coroutines.runBlocking {
+            val resolver = com.example.data.feed.MediaLinkResolver(
+                openMediaRepo = com.example.data.feed.OpenMediaFeedRepository()
+            )
+            val streams = listOf(
+                com.example.browser.DetectedStream(
+                    mediaUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4&range=0-4096",
+                    pageUrl = "https://m.youtube.com/watch?v=aqz-KE-bpKQ",
+                    pageTitle = "Test Video",
+                    mimeType = "video/mp4",
+                    qualityLabel = "1080P",
+                    requestHeaders = mapOf("User-Agent" to "GuestUA")
+                ),
+                com.example.browser.DetectedStream(
+                    mediaUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&range=0-2048",
+                    pageUrl = "https://m.youtube.com/watch?v=aqz-KE-bpKQ",
+                    pageTitle = "Test Video",
+                    mimeType = "audio/mp4",
+                    qualityLabel = "Stream",
+                    requestHeaders = mapOf("User-Agent" to "GuestUA")
+                )
+            )
+            val result = resolver.expandSniffedStreams(
+                pageTitle = "Test Video",
+                pageUrl = "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+                streams = streams,
+                hasBlobPlayerOnPage = true,
+                baseHeaders = mapOf(
+                    "Origin" to "https://m.youtube.com",
+                    "Referer" to "https://m.youtube.com/",
+                    "User-Agent" to "BaseUA"
+                ),
+                allowDirectPageFallback = false
+            )
+            val muxed = result.variants.firstOrNull { it.streamKind == com.example.media.StreamKind.DASH_MUXED }
+            val audioOnly = result.variants.firstOrNull { it.isAudioOnly }
+            assertTrue(muxed != null)
+            assertTrue(audioOnly != null)
+            assertEquals(1080, muxed!!.height)
+            assertEquals("https://www.youtube.com/watch?v=aqz-KE-bpKQ", muxed.sourcePageUrl)
+            assertFalse(muxed.headers.containsKey("Origin"))
+            assertFalse(muxed.headers.containsKey("Referer"))
+            assertEquals("GuestUA", muxed.headers["User-Agent"])
+        }
+
+    @Test
+    fun `sniffer filters post requests handles itag only urls and strips unsigned ump params`() {
+        assertTrue(
+            SnifferUrlMatcher.shouldIgnoreInterceptedRequest(
+                method = "POST",
+                url = "https://rr3.googlevideo.com/videoplayback?itag=137&ump=1"
+            )
+        )
+        assertFalse(
+            SnifferUrlMatcher.shouldIgnoreInterceptedRequest(
+                method = "GET",
+                url = "https://rr3.googlevideo.com/videoplayback?itag=137"
+            )
+        )
+        assertTrue(
+            SnifferUrlMatcher.isMediaCandidate("https://rr3.googlevideo.com/videoplayback?expire=999&itag=137&source=youtube")
+        )
+
+        val runtimeUmpUrl =
+            "https://rr3.googlevideo.com/videoplayback?expire=999&sparams=expire,itag&itag=18&ump=1&srfvp=1&alr=yes&range=0-1024"
+        assertFalse(SnifferUrlMatcher.isSignedUmpLockedUrl(runtimeUmpUrl))
+        assertEquals(
+            "https://rr3.googlevideo.com/videoplayback?expire=999&sparams=expire,itag&itag=18",
+            SnifferUrlMatcher.stripEphemeralRangeParams(runtimeUmpUrl)
+        )
+
+        val signedUmpUrl =
+            "https://rr3.googlevideo.com/videoplayback?expire=999&sparams=expire,itag,ump&itag=137&ump=1&range=0-1024"
+        assertTrue(SnifferUrlMatcher.isSignedUmpLockedUrl(signedUmpUrl))
+        assertEquals(
+            "https://rr3.googlevideo.com/videoplayback?expire=999&sparams=expire,itag,ump&itag=137&ump=1",
+            SnifferUrlMatcher.stripEphemeralRangeParams(signedUmpUrl)
+        )
+    }
+
+    @Test
+    fun `browser route matcher preserves same youtube video across query changes and browser notice avoids discover prompt`() =
+        kotlinx.coroutines.runBlocking {
+            assertTrue(
+                com.example.ui.viewmodel.BrowserViewModel.isSameMediaRoute(
+                    "https://m.youtube.com/watch?v=CEbB9kdu8ng",
+                    "https://m.youtube.com/watch?v=CEbB9kdu8ng&pp=igg%3D"
+                )
+            )
+            assertFalse(
+                com.example.ui.viewmodel.BrowserViewModel.isSameMediaRoute(
+                    "https://m.youtube.com/watch?v=CEbB9kdu8ng",
+                    "https://m.youtube.com/watch?v=aqz-KE-bpKQ"
+                )
+            )
+
+            val resolver = com.example.data.feed.MediaLinkResolver(
+                openMediaRepo = com.example.data.feed.OpenMediaFeedRepository()
+            )
+            val emptyBrowserResult = resolver.expandSniffedStreams(
+                pageTitle = "Guzarish",
+                pageUrl = "https://m.youtube.com/watch?v=CEbB9kdu8ng",
+                streams = emptyList(),
+                hasBlobPlayerOnPage = true,
+                baseHeaders = emptyMap(),
+                allowDirectPageFallback = false,
+                isBrowserContext = true
+            )
+            val notice = emptyBrowserResult.noticeMessage.orEmpty()
+            assertTrue(notice.contains("Play to Capture"))
+            assertTrue(notice.contains("Reload Clean Mode"))
+            assertFalse(notice.contains("Watch Free"))
+        }
+
+    @Test
+    fun `discover repository provides instant curated and youtube snapshots without network`() {
+        val repo = com.example.data.feed.OpenMediaFeedRepository()
+        val forYou = repo.curatedSnapshot(com.example.data.feed.DiscoverCategory.FOR_YOU, "")
+        val music = repo.curatedSnapshot(com.example.data.feed.DiscoverCategory.MUSIC, "")
+        val youtube = repo.curatedSnapshot(com.example.data.feed.DiscoverCategory.YOUTUBE, "")
+        val shelf = repo.youtubeRecommendationsSnapshot(com.example.data.feed.DiscoverCategory.FOR_YOU, "", limit = 10)
+
+        assertTrue(forYou.isNotEmpty())
+        assertTrue(music.isNotEmpty())
+        assertTrue(music.all { it.isAudioOnly })
+        assertTrue(youtube.isNotEmpty())
+        assertTrue(youtube.all { it.youtubeVideoId != null })
+        assertTrue(shelf.isNotEmpty())
+    }
+
+    @Test
+    fun `app error handler classifies errors records history and formats diagnostics`() {
+        com.example.util.AppErrorHandler.clearHistory()
+
+        val http403 = com.example.util.AppErrorHandler.record(
+            source = "DASH Mux Transfer",
+            throwable = com.example.download.HttpStreamExpiredException(403, "HTTP 403 downloading track")
+        )
+        assertEquals(com.example.util.ErrorCategory.STREAM_EXPIRED, http403.category)
+        assertEquals(403, http403.httpCode)
+        assertTrue(http403.title.contains("403"))
+
+        val dns = com.example.util.AppErrorHandler.classify(
+            throwable = java.net.UnknownHostException("rr4.googlevideo.com")
+        )
+        assertEquals(com.example.util.ErrorCategory.NETWORK_DNS, dns.category)
+
+        val storage = com.example.util.AppErrorHandler.classify(
+            rawMessage = "write failed: ENOSPC (No space left on device)"
+        )
+        assertEquals(com.example.util.ErrorCategory.STORAGE_FULL, storage.category)
+
+        val htmlPayload = com.example.util.AppErrorHandler.classify(
+            rawMessage = "Server returned text/html page instead of media track"
+        )
+        assertEquals(com.example.util.ErrorCategory.INVALID_HTML_PAYLOAD, htmlPayload.category)
+
+        val drm = com.example.util.AppErrorHandler.classify(
+            rawMessage = "Protected DRM (SAMPLE-AES) stream"
+        )
+        assertEquals(com.example.util.ErrorCategory.DRM_PROTECTED, drm.category)
+        assertFalse(drm.isRecoverable)
+
+        assertEquals(1, com.example.util.AppErrorHandler.recentErrors.value.size)
+        val diag = com.example.util.AppErrorHandler.formatDiagnosticsText()
+        assertTrue(diag.contains("DASH Mux Transfer"))
+        assertTrue(diag.contains("403"))
+
+        com.example.util.AppErrorHandler.clearHistory()
+        assertTrue(com.example.util.AppErrorHandler.recentErrors.value.isEmpty())
+    }
+
+    @Test
+    fun `download prober sanitizes signed cdn headers and preserves safe user agent`() {
+        val gvUrl = "https://rr4---sn-2uja-pncy.googlevideo.com/videoplayback?expire=1799999999&ip=1.2.3.4&itag=137"
+        assertTrue(com.example.download.DownloadProber.isSignedCdnUrl(gvUrl))
+
+        val dirty = mapOf(
+            "User-Agent" to "CustomUA",
+            "Origin" to "https://m.youtube.com",
+            "Referer" to "https://m.youtube.com/watch?v=CEbB9kdu8ng",
+            "Cookie" to "VISITOR_INFO1_LIVE=xyz",
+            "Range" to "bytes=0-1024"
+        )
+        val cleanNoCookie = com.example.download.DownloadProber.sanitizeCdnHeaders(gvUrl, dirty, stripCookies = true)
+        assertEquals("CustomUA", cleanNoCookie["User-Agent"])
+        assertFalse(cleanNoCookie.containsKey("Origin"))
+        assertFalse(cleanNoCookie.containsKey("Referer"))
+        assertFalse(cleanNoCookie.containsKey("Cookie"))
+        assertFalse(cleanNoCookie.containsKey("Range"))
+
+        val regularUrl = "https://cdn.example.org/videos/movie.mp4"
+        assertFalse(com.example.download.DownloadProber.isSignedCdnUrl(regularUrl))
+        val regularSanitized = com.example.download.DownloadProber.sanitizeCdnHeaders(regularUrl, dirty, stripCookies = true)
+        assertEquals("https://m.youtube.com", regularSanitized["Origin"])
+        assertEquals("https://m.youtube.com/watch?v=CEbB9kdu8ng", regularSanitized["Referer"])
+    }
+
+    @Test
+    fun `native transfer bridge inspects magic headers and writes base64 chunks cleanly`() {
+        val htmlBytes = "  \n<!DOCTYPE html><html><body>blocked</body></html>".toByteArray()
+        assertEquals(
+            com.example.nativeengine.MediaMagicType.HTML,
+            com.example.nativeengine.NativeTransferBridge.inspectHeaderMagic(htmlBytes)
+        )
+
+        val mp4Bytes = byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+        assertEquals(
+            com.example.nativeengine.MediaMagicType.MP4,
+            com.example.nativeengine.NativeTransferBridge.inspectHeaderMagic(mp4Bytes)
+        )
+
+        val webmBytes = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(), 0x01, 0x00)
+        assertEquals(
+            com.example.nativeengine.MediaMagicType.WEBM,
+            com.example.nativeengine.NativeTransferBridge.inspectHeaderMagic(webmBytes)
+        )
+
+        val hlsBytes = "#EXTM3U\n#EXT-X-VERSION:3".toByteArray()
+        assertEquals(
+            com.example.nativeengine.MediaMagicType.HLS_PLAYLIST,
+            com.example.nativeengine.NativeTransferBridge.inspectHeaderMagic(hlsBytes)
+        )
+
+        val audioBytes = "ID3\u0003\u0000\u0000".toByteArray()
+        assertEquals(
+            com.example.nativeengine.MediaMagicType.AUDIO,
+            com.example.nativeengine.NativeTransferBridge.inspectHeaderMagic(audioBytes)
+        )
+
+        val tmp = java.io.File.createTempFile("gn_native_test_", ".bin")
+        try {
+            assertTrue(com.example.nativeengine.NativeTransferBridge.preallocateFile(tmp, 10L))
+            val b64 = java.util.Base64.getEncoder().encodeToString("HELLO".toByteArray())
+            val written = com.example.nativeengine.NativeTransferBridge.decodeBase64AndWrite(tmp, 0L, b64)
+            assertEquals(5L, written)
+            val tail = "WORLD".toByteArray()
+            assertEquals(5L, com.example.nativeengine.NativeTransferBridge.writeChunk(tmp, 5L, tail, tail.size))
+            assertEquals("HELLOWORLD", tmp.readText())
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun `download prober rewrites query range params and playback model carries web fallback flag`() {
+        val baseUrl = "https://rr4---sn-2uja.googlevideo.com/videoplayback?expire=9999&itag=137&range=0-100"
+        val rewritten = com.example.download.DownloadProber.appendOrReplaceQueryRange(baseUrl, 0L, 65535L)
+        assertTrue(rewritten.contains("expire=9999"))
+        assertTrue(rewritten.contains("itag=137"))
+        assertTrue(rewritten.contains("range=0-65535"))
+        assertFalse(rewritten.contains("range=0-100"))
+
+        val fallbackPlayback = com.example.data.feed.ResolvedPlaybackMedia(
+            title = "Fallback Clip",
+            subtitle = "YouTube • Browser Stream",
+            url = "https://m.youtube.com/watch?v=CEbB9kdu8ng",
+            mimeType = "text/html",
+            isAudioOnly = false,
+            sourcePageUrl = "https://m.youtube.com/watch?v=CEbB9kdu8ng",
+            preferWebFallback = true
+        )
+        assertTrue(fallbackPlayback.preferWebFallback)
+    }
+
+    @Test
+    fun `chromium stream bridge parses clen length query parameter cleanly`() {
+        val videoUrl = "https://rr4---sn-test.googlevideo.com/videoplayback?expire=9999&clen=48291044&itag=137"
+        val audioUrl = "https://rr4---sn-test.googlevideo.com/videoplayback?expire=9999&clen=4102900&itag=140"
+        val vClen = com.example.download.ChromiumStreamBridge.extractClenFromUrl(videoUrl)
+        val aClen = com.example.download.ChromiumStreamBridge.extractClenFromUrl(audioUrl)
+        assertEquals(48_291_044L, vClen)
+        assertEquals(4_102_900L, aClen)
+        assertEquals(52_393_944L, vClen + aClen)
+        assertEquals(-1L, com.example.download.ChromiumStreamBridge.extractClenFromUrl("https://cdn.example.com/clip.mp4"))
+    }
+
+    @Test
+    fun `ump sabr urls and non media content types are rejected across sniffer and prober`() {
+        val umpEncoded = "https://rr4---sn-2uja.googlevideo.com/videoplayback?expire=9999&mime=application%2Fvnd.yt-ump&itag=137"
+        val sabrPath = "https://rr4---sn-2uja.googlevideo.com/sabr?sabr=1&c=MWEB"
+        val headerlessPlayback = "https://rr4---sn-2uja.googlevideo.com/videoplayback?expire=9999&c=MWEB"
+        val realTrack = "https://rr4---sn-2uja.googlevideo.com/videoplayback?expire=9999&itag=137&mime=video%2Fmp4&clen=48291044"
+
+        assertTrue(SnifferUrlMatcher.isSabrOrUmpMime("application/vnd.yt-ump"))
+        assertTrue(SnifferUrlMatcher.isSabrOrUmpEnvelopeUrl(umpEncoded))
+        assertTrue(SnifferUrlMatcher.isSabrOrUmpEnvelopeUrl(sabrPath))
+        assertTrue(SnifferUrlMatcher.isSabrOrUmpEnvelopeUrl(headerlessPlayback))
+        assertFalse(SnifferUrlMatcher.isSabrOrUmpEnvelopeUrl(realTrack))
+
+        assertFalse(SnifferUrlMatcher.isMediaCandidate(umpEncoded))
+        assertFalse(SnifferUrlMatcher.isMediaCandidate(sabrPath))
+        assertFalse(SnifferUrlMatcher.isMediaCandidate(headerlessPlayback))
+        assertTrue(SnifferUrlMatcher.isMediaCandidate(realTrack))
+
+        assertTrue(SnifferUrlMatcher.shouldIgnoreInterceptedRequest("GET", umpEncoded))
+        assertTrue(SnifferUrlMatcher.shouldIgnoreInterceptedRequest("GET", sabrPath))
+        assertFalse(SnifferUrlMatcher.shouldIgnoreInterceptedRequest("GET", realTrack))
+
+        assertEquals(1024L, com.example.download.DownloadProber.MIN_VALID_MEDIA_BYTES)
+        assertTrue(com.example.download.DownloadProber.isNonMediaContentType("application/vnd.yt-ump"))
+        assertTrue(com.example.download.DownloadProber.isNonMediaContentType("text/html; charset=utf-8"))
+        assertTrue(com.example.download.DownloadProber.isNonMediaContentType("application/json"))
+        assertTrue(com.example.download.DownloadProber.isNonMediaContentType("application/x-protobuf"))
+        assertFalse(com.example.download.DownloadProber.isNonMediaContentType("video/mp4"))
+        assertFalse(com.example.download.DownloadProber.isNonMediaContentType("audio/mp4"))
+        assertFalse(com.example.download.DownloadProber.isNonMediaContentType("application/vnd.apple.mpegurl", expectPlaylist = true))
+    }
+
+    @Test
+    fun `media link resolver drops vnd yt ump streams and avoids auto stream track label`() =
+        kotlinx.coroutines.runBlocking {
+            val resolver = com.example.data.feed.MediaLinkResolver(
+                openMediaRepo = com.example.data.feed.OpenMediaFeedRepository()
+            )
+            val streams = listOf(
+                com.example.browser.DetectedStream(
+                    mediaUrl = "https://rr4---sn-test.googlevideo.com/videoplayback?itag=18&mime=application%2Fvnd.yt-ump",
+                    pageUrl = "https://m.youtube.com/watch?v=aqz-KE-bpKQ",
+                    pageTitle = "Test Video",
+                    mimeType = "application/vnd.yt-ump",
+                    qualityLabel = "Stream"
+                ),
+                com.example.browser.DetectedStream(
+                    mediaUrl = "https://cdn.example.com/fallback_stream.mp4",
+                    pageUrl = "https://example.com/watch",
+                    pageTitle = "Example Video",
+                    mimeType = "video/mp4",
+                    qualityLabel = "Stream"
+                )
+            )
+            val result = resolver.expandSniffedStreams(
+                pageTitle = "Example Video",
+                pageUrl = "https://example.com/watch",
+                streams = streams,
+                hasBlobPlayerOnPage = false,
+                baseHeaders = emptyMap(),
+                allowDirectPageFallback = false,
+                isBrowserContext = true
+            )
+            assertTrue(result.variants.none { it.videoUrl.contains("vnd.yt-ump") })
+            assertTrue(result.variants.none { it.label == "Auto Stream Video Track" })
+            assertTrue(result.variants.any { it.videoUrl == "https://cdn.example.com/fallback_stream.mp4" })
+        }
 }
 

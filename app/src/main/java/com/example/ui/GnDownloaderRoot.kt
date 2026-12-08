@@ -316,6 +316,7 @@ fun GnDownloaderRoot(
                                         val cleanBase = resolved.title.take(44).trim().ifBlank { "media_download" }
                                         val customName = FormatUtils.sanitizeFileName("$cleanBase.$ext")
                                         val qLabel = selectedOption?.label ?: resolved.subtitle
+                                        val pageOrigin = selectedOption?.sourcePageUrl ?: resolved.sourcePageUrl
                                         if (selectedOption != null && (selectedOption.audioUrl != null || selectedOption.streamKind != com.example.media.StreamKind.PROGRESSIVE)) {
                                             queueVm.enqueueResolvedVariant(
                                                 variant = com.example.media.ResolvedMediaVariant(
@@ -329,7 +330,8 @@ fun GnDownloaderRoot(
                                                     height = selectedOption.qualityRank,
                                                     sizeBytes = selectedOption.sizeBytes,
                                                     isAudioOnly = selectedOption.isAudioOnly,
-                                                    headers = effectiveHeaders
+                                                    headers = effectiveHeaders,
+                                                    sourcePageUrl = pageOrigin
                                                 ),
                                                 title = cleanBase,
                                                 segmentCount = preferences.defaultSegmentCount,
@@ -342,7 +344,8 @@ fun GnDownloaderRoot(
                                                 customFileName = customName,
                                                 segmentCount = preferences.defaultSegmentCount,
                                                 preProbed = null,
-                                                requestHeaders = effectiveHeaders
+                                                requestHeaders = effectiveHeaders,
+                                                sourcePageUrl = pageOrigin
                                             )
                                             showMessage("Queued $customName ($qLabel)")
                                         }
@@ -385,6 +388,7 @@ fun GnDownloaderRoot(
                                         val effectiveHeaders = selectedOption?.headers?.ifEmpty { media.headers }
                                             ?: media.headers
                                         val cleanBase = media.title.take(44).trim().ifBlank { "browser_media" }
+                                        val pageOrigin = selectedOption?.sourcePageUrl ?: media.sourcePageUrl
                                         if (selectedOption != null && (selectedOption.audioUrl != null || selectedOption.streamKind != com.example.media.StreamKind.PROGRESSIVE)) {
                                             browserVm.enqueueResolvedVariant(
                                                 variant = com.example.media.ResolvedMediaVariant(
@@ -398,7 +402,8 @@ fun GnDownloaderRoot(
                                                     height = selectedOption.qualityRank,
                                                     sizeBytes = selectedOption.sizeBytes,
                                                     isAudioOnly = selectedOption.isAudioOnly,
-                                                    headers = effectiveHeaders
+                                                    headers = effectiveHeaders,
+                                                    sourcePageUrl = pageOrigin
                                                 ),
                                                 title = cleanBase,
                                                 segments = preferences.defaultSegmentCount,
@@ -415,7 +420,8 @@ fun GnDownloaderRoot(
                                                 url = targetUrl,
                                                 suggestedName = FormatUtils.sanitizeFileName("$cleanBase.$ext"),
                                                 segments = preferences.defaultSegmentCount,
-                                                headers = effectiveHeaders
+                                                headers = effectiveHeaders,
+                                                sourcePageUrl = pageOrigin
                                             )
                                         }
                                         showMessage("Queued $cleanBase for download")

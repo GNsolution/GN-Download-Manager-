@@ -37,8 +37,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -80,11 +78,9 @@ fun AmbientGradientBackdrop(
     Box(
         modifier = modifier.background(bg)
     ) {
-        // Animated dynamic gradient + hardware-blurred luminous cyan/teal orbs (fallback soft radial on API < 31)
+        // Smooth feathered animated radial orbs (avoids expensive 60fps full-screen RenderEffect blur stalls)
         Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .blur(76.dp, BlurredEdgeTreatment.Unbounded)
+            modifier = Modifier.fillMaxSize()
         ) {
             val w = size.width
             val h = size.height
@@ -109,13 +105,14 @@ fun AmbientGradientBackdrop(
                 x = w * (0.22f + 0.14f * cosP),
                 y = h * (0.16f + 0.08f * sinP)
             )
-            val orb1Radius = (w * 0.62f).coerceAtLeast(220f)
+            val orb1Radius = (w * 0.72f).coerceAtLeast(260f)
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(
-                        gn.ambientGlowTop,
-                        gn.ambientGlowTop.copy(alpha = gn.ambientGlowTop.alpha * 0.45f),
-                        Color.Transparent
+                    colorStops = arrayOf(
+                        0.0f to gn.ambientGlowTop,
+                        0.42f to gn.ambientGlowTop.copy(alpha = gn.ambientGlowTop.alpha * 0.55f),
+                        0.75f to gn.ambientGlowTop.copy(alpha = gn.ambientGlowTop.alpha * 0.18f),
+                        1.0f to Color.Transparent
                     ),
                     center = orb1Center,
                     radius = orb1Radius
@@ -129,13 +126,14 @@ fun AmbientGradientBackdrop(
                 x = w * (0.82f - 0.16f * sinP),
                 y = h * (0.48f + 0.11f * cosP)
             )
-            val orb2Radius = (w * 0.56f).coerceAtLeast(200f)
+            val orb2Radius = (w * 0.66f).coerceAtLeast(240f)
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(
-                        gn.ambientGlowMid,
-                        gn.ambientGlowMid.copy(alpha = gn.ambientGlowMid.alpha * 0.4f),
-                        Color.Transparent
+                    colorStops = arrayOf(
+                        0.0f to gn.ambientGlowMid,
+                        0.42f to gn.ambientGlowMid.copy(alpha = gn.ambientGlowMid.alpha * 0.52f),
+                        0.75f to gn.ambientGlowMid.copy(alpha = gn.ambientGlowMid.alpha * 0.16f),
+                        1.0f to Color.Transparent
                     ),
                     center = orb2Center,
                     radius = orb2Radius
@@ -149,13 +147,14 @@ fun AmbientGradientBackdrop(
                 x = w * (0.34f + 0.18f * sinP),
                 y = h * (0.86f - 0.09f * cosP)
             )
-            val orb3Radius = (w * 0.68f).coerceAtLeast(240f)
+            val orb3Radius = (w * 0.78f).coerceAtLeast(280f)
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(
-                        gn.ambientGlowBottom,
-                        gn.ambientGlowBottom.copy(alpha = gn.ambientGlowBottom.alpha * 0.42f),
-                        Color.Transparent
+                    colorStops = arrayOf(
+                        0.0f to gn.ambientGlowBottom,
+                        0.42f to gn.ambientGlowBottom.copy(alpha = gn.ambientGlowBottom.alpha * 0.52f),
+                        0.75f to gn.ambientGlowBottom.copy(alpha = gn.ambientGlowBottom.alpha * 0.16f),
+                        1.0f to Color.Transparent
                     ),
                     center = orb3Center,
                     radius = orb3Radius

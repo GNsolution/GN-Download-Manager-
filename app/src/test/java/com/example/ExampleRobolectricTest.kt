@@ -142,5 +142,118 @@ class ExampleRobolectricTest {
         assertEquals("18M views", first.viewsLabel)
         assertEquals("https://m.youtube.com/watch?v=aqz-KE-bpKQ", first.sourcePageUrl)
     }
+
+    @Test
+    fun `database persists sourcePageUrl and preferredHeight for expired stream recovery`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, GnDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = db.downloadDao()
+            val taskId = dao.insertTask(
+                DownloadTaskEntity(
+                    url = "https://rr1.googlevideo.com/videoplayback?itag=137",
+                    fileName = "song_1080p.mp4",
+                    mimeType = "video/mp4",
+                    totalBytes = 25_000_000L,
+                    downloadedBytes = 1_000_000L,
+                    speedBytesPerSec = 0L,
+                    segmentCount = 4,
+                    supportsRange = true,
+                    status = DownloadStatus.ACTIVE,
+                    localTempPath = "/tmp/song.part",
+                    outputUri = null,
+                    errorMessage = null,
+                    sourcePageUrl = "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+                    preferredHeight = 1080
+                )
+            )
+            val loaded = dao.getTaskWithSegments(taskId)!!.task
+            assertEquals("https://www.youtube.com/watch?v=aqz-KE-bpKQ", loaded.sourcePageUrl)
+            assertEquals(1080, loaded.preferredHeight)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `detector asset loader loads bundled json rules html css overlay and chunk bridge scripts`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val rules = com.example.browser.DetectorAssetLoader.loadPlatformRules(context)
+        assertTrue(rules.isNotEmpty())
+        val ytRule = rules.firstOrNull { it.id == "youtube" }
+        assertTrue(ytRule != null)
+        assertTrue(ytRule!!.supportsQueryRangeParam)
+        assertTrue(ytRule.stripCookiesOnSignedCdn)
+
+        val withOverlay = com.example.browser.DetectorAssetLoader.buildDetectorInjectionScript(context, showOverlay = true)
+        assertTrue(withOverlay.contains("window.__gnShowOverlay = true"))
+        assertTrue(withOverlay.contains("gn-detector-pill"))
+        assertTrue(withOverlay.contains("addSourceBuffer"))
+
+        val headless = com.example.browser.DetectorAssetLoader.buildDetectorInjectionScript(context, showOverlay = false)
+        assertTrue(headless.contains("window.__gnShowOverlay = false"))
+
+        val chunkBridge = com.example.browser.DetectorAssetLoader.loadChunkBridgeScript(context)
+        assertTrue(chunkBridge.contains("__gnStreamTransfer"))
+        assertTrue(chunkBridge.contains("GnChunkBridge"))
+        assertTrue(chunkBridge.contains("var step = 8192"))
+        assertTrue(chunkBridge.contains("extractClen"))
+
+        val snifferJs = context.assets.open("detector/sniffer.js").bufferedReader().use { it.readText() }
+        assertFalse(snifferJs.contains(".innerHTML"))
+        assertTrue(snifferJs.contains("shadowRoot"))
+        assertTrue(snifferJs.contains("hlsUrl"))
+        assertEquals("Play & Capture", context.getString(R.string.browser_play_capture))
+    }
+
+    @Test
+    fun `chromium stream bridge resolves lightweight robots txt origin prime urls`() {
+        val ytPrime = com.example.download.ChromiumStreamBridge.resolveLightweightOriginPrimeUrl(
+            mediaUrl = "https://rr4---sn-test.googlevideo.com/videoplayback?itag=137",
+            sourcePageUrl = "https://m.youtube.com/watch?v=aqz-KE-bpKQ"
+        )
+        assertEquals("https://m.youtube.com/robots.txt", ytPrime)
+
+        val defaultYtPrime = com.example.download.ChromiumStreamBridge.resolveLightweightOriginPrimeUrl(
+            mediaUrl = "https://rr4---sn-test.googlevideo.com/videoplayback?itag=137",
+            sourcePageUrl = null
+        )
+        assertEquals("https://www.youtube.com/robots.txt", defaultYtPrime)
+
+        val genericPrime = com.example.download.ChromiumStreamBridge.resolveLightweightOriginPrimeUrl(
+            mediaUrl = "https://cdn.example.org/videos/movie.mp4",
+            sourcePageUrl = "https://archive.org/details/sample"
+        )
+        assertEquals("https://archive.org/robots.txt", genericPrime)
+    }
+
+    @Test
+    fun `youtube public feed provider instant fallback emits crisp 16x9 mqdefault thumbnails`() {
+        val provider = com.example.data.feed.YouTubePublicFeedProvider()
+        val items = provider.instantFallbackRecommendations(
+            category = com.example.data.feed.DiscoverCategory.YOUTUBE
+        )
+        assertTrue(items.isNotEmpty())
+        assertTrue(items.all { it.thumbnailUrl.contains("/mqdefault.jpg") })
+        assertTrue(items.all { it.thumbnailUrl.startsWith("https://i.ytimg.com/vi/") })
+    }
+
+    @Test
+    fun `detector scripts and json rules block vnd yt ump payloads and sync spa page state`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val snifferJs = context.assets.open("detector/sniffer.js").bufferedReader().use { it.readText() }
+        val chunkBridgeJs = context.assets.open("detector/chunk_bridge.js").bufferedReader().use { it.readText() }
+        val rulesJson = context.assets.open("detector/rules.json").bufferedReader().use { it.readText() }
+
+        assertTrue(snifferJs.contains("vnd.yt-ump"))
+        assertTrue(snifferJs.contains("canonicalKey"))
+        assertTrue(snifferJs.contains("syncPageState"))
+        assertTrue(snifferJs.contains("reportPageState"))
+        assertTrue(chunkBridgeJs.contains("vnd.yt-ump"))
+        assertTrue(chunkBridgeJs.contains("x-protobuf"))
+        assertTrue(rulesJson.contains("itag=\\\\d+"))
+    }
 }
 

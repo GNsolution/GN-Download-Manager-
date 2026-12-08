@@ -2,17 +2,21 @@ package com.example.data.feed
 
 import com.example.download.DownloadProber
 import com.example.media.StreamKind
+import com.example.util.AppErrorHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class DiscoverCategory(val label: String, val archiveQuery: String) {
     FOR_YOU("FOR YOU", "mediatype:(movies OR audio) AND format:(MPEG4 OR MP3 OR \"VBR MP3\") AND NOT access-restricted-item:true"),
@@ -35,7 +39,8 @@ data class MediaDownloadOption(
     val qualityRank: Int,
     val audioUrl: String? = null,
     val streamKind: StreamKind = StreamKind.PROGRESSIVE,
-    val headers: Map<String, String> = emptyMap()
+    val headers: Map<String, String> = emptyMap(),
+    val sourcePageUrl: String? = null
 )
 
 data class DiscoverMediaItem(
@@ -64,71 +69,153 @@ data class ResolvedPlaybackMedia(
     val qualityOptions: List<MediaDownloadOption> = emptyList(),
     val headers: Map<String, String> = emptyMap(),
     val thumbnailUrl: String? = null,
-    val sourcePageUrl: String? = null
+    val sourcePageUrl: String? = null,
+    val preferWebFallback: Boolean = false
 )
 
 class OpenMediaFeedRepository(
     private val client: OkHttpClient = DownloadProber.defaultOkHttpClient(),
     private val prober: DownloadProber = DownloadProber(client)
 ) {
+    private val feedClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
+        .build()
     private val optionsCache = ConcurrentHashMap<String, List<MediaDownloadOption>>()
     private val playbackCache = ConcurrentHashMap<String, ResolvedPlaybackMedia>()
-    private val youtubeProvider = YouTubePublicFeedProvider(client)
+    private val youtubeProvider = YouTubePublicFeedProvider(feedClient)
     private val youtubeExtractor = YouTubePublicStreamExtractor(client, prober)
+    private val openRefreshCounter = AtomicInteger(((System.currentTimeMillis() / 1000L) % 101L).toInt().coerceAtLeast(0))
+    var fallbackLinkResolver: (suspend (String) -> ResolvedLinkResult?)? = null
 
-    suspend fun fetchYouTubeRecommendations(
+    fun clearItemCache(itemId: String) {
+        optionsCache.remove(itemId)
+        playbackCache.remove(itemId)
+    }
+
+    fun clearTransientCaches() {
+        playbackCache.clear()
+        optionsCache.clear()
+    }
+
+    fun curatedSnapshot(
+        category: DiscoverCategory,
+        searchQuery: String,
+        interestProfile: InterestProfile = InterestProfile()
+    ): List<DiscoverMediaItem> {
+        return if (category == DiscoverCategory.YOUTUBE) {
+            youtubeProvider.instantFallbackRecommendations(
+                category = category,
+                searchQuery = searchQuery,
+                interestProfile = interestProfile,
+                limit = 16
+            )
+        } else {
+            curatedItemsFor(category, searchQuery, interestProfile)
+        }
+    }
+
+    fun youtubeRecommendationsSnapshot(
         category: DiscoverCategory,
         searchQuery: String,
         interestProfile: InterestProfile = InterestProfile(),
         limit: Int = 10
-    ): List<DiscoverMediaItem> = youtubeProvider.fetchRecommendations(
+    ): List<DiscoverMediaItem> = youtubeProvider.instantFallbackRecommendations(
         category = category,
         searchQuery = searchQuery,
         interestProfile = interestProfile,
         limit = limit
     )
 
+    suspend fun fetchYouTubeRecommendations(
+        category: DiscoverCategory,
+        searchQuery: String,
+        interestProfile: InterestProfile = InterestProfile(),
+        limit: Int = 10,
+        forceRefresh: Boolean = false
+    ): List<DiscoverMediaItem> = youtubeProvider.fetchRecommendations(
+        category = category,
+        searchQuery = searchQuery,
+        interestProfile = interestProfile,
+        limit = limit,
+        forceRefresh = forceRefresh
+    )
+
     suspend fun fetchFeed(
         category: DiscoverCategory,
         searchQuery: String,
         interestProfile: InterestProfile = InterestProfile(),
-        page: Int = 1
+        page: Int = 1,
+        forceRefresh: Boolean = false
     ): List<DiscoverMediaItem> = withContext(Dispatchers.IO) {
+        val refreshSeq = if (forceRefresh && page == 1) {
+            playbackCache.clear()
+            openRefreshCounter.incrementAndGet()
+        } else {
+            openRefreshCounter.get()
+        }
+
         if (category == DiscoverCategory.YOUTUBE) {
-            return@withContext youtubeProvider.fetchRecommendations(
-                category = category,
-                searchQuery = searchQuery,
-                interestProfile = interestProfile,
-                limit = 16
-            )
+            val ytItems = withTimeoutOrNull(9_500L) {
+                youtubeProvider.fetchRecommendations(
+                    category = category,
+                    searchQuery = searchQuery,
+                    interestProfile = interestProfile,
+                    limit = 16,
+                    forceRefresh = forceRefresh
+                )
+            }.orEmpty()
+            return@withContext ytItems.ifEmpty {
+                youtubeProvider.instantFallbackRecommendations(
+                    category = category,
+                    searchQuery = searchQuery,
+                    interestProfile = interestProfile,
+                    limit = 16
+                )
+            }
         }
 
-        val curated = if (page == 1) curatedItemsFor(category, searchQuery, interestProfile) else emptyList()
+        val curatedRaw = if (page == 1) curatedItemsFor(category, searchQuery, interestProfile) else emptyList()
+        val curated = if (curatedRaw.size > 1 && searchQuery.isBlank()) {
+            val shift = refreshSeq % curatedRaw.size
+            curatedRaw.drop(shift) + curatedRaw.take(shift)
+        } else curatedRaw
 
-        val (wikimediaItems, archiveItems) = coroutineScope {
-            val wikiDeferred = async {
-                runCatching { fetchWikimediaItems(category, searchQuery, interestProfile, page) }
-                    .getOrDefault(emptyList())
+        val (wikimediaItems, archiveItems) = withTimeoutOrNull(9_000L) {
+            coroutineScope {
+                val wikiDeferred = async {
+                    runCatching { fetchWikimediaItems(category, searchQuery, interestProfile, page, refreshSeq) }
+                        .getOrDefault(emptyList())
+                }
+                val archiveDeferred = async {
+                    runCatching { fetchArchiveItems(category, searchQuery, interestProfile, page, refreshSeq) }
+                        .getOrDefault(emptyList())
+                }
+                wikiDeferred.await() to archiveDeferred.await()
             }
-            val archiveDeferred = async {
-                runCatching { fetchArchiveItems(category, searchQuery, interestProfile, page) }
-                    .getOrDefault(emptyList())
-            }
-            wikiDeferred.await() to archiveDeferred.await()
-        }
+        } ?: (emptyList<DiscoverMediaItem>() to emptyList())
 
         val combined = buildList {
+            val hasLiveItems = wikimediaItems.isNotEmpty() || archiveItems.isNotEmpty()
             if (curated.isNotEmpty()) {
-                addAll(curated.take(3))
+                addAll(if (hasLiveItems) curated.take(1) else curated.take(3))
             }
             val maxInterleave = maxOf(wikimediaItems.size, archiveItems.size)
             for (i in 0 until maxInterleave) {
-                if (i < wikimediaItems.size) add(wikimediaItems[i])
-                if (i < archiveItems.size) add(archiveItems[i])
+                if (refreshSeq % 2 == 0) {
+                    if (i < archiveItems.size) add(archiveItems[i])
+                    if (i < wikimediaItems.size) add(wikimediaItems[i])
+                } else {
+                    if (i < wikimediaItems.size) add(wikimediaItems[i])
+                    if (i < archiveItems.size) add(archiveItems[i])
+                }
+                if (hasLiveItems && i == 2 && curated.size > 1) {
+                    add(curated[1])
+                }
             }
-            if (curated.size > 3) {
-                addAll(curated.drop(3))
-            }
+            val remainingCurated = if (hasLiveItems) curated.drop(2) else curated.drop(3)
+            addAll(remainingCurated)
         }
         combined.distinctBy { it.id }
     }
@@ -137,22 +224,33 @@ class OpenMediaFeedRepository(
         category: DiscoverCategory,
         searchQuery: String,
         interestProfile: InterestProfile,
-        page: Int
+        page: Int,
+        refreshSeq: Int = 0
     ): List<DiscoverMediaItem> {
         val isAudioTab = category == DiscoverCategory.MUSIC || category == DiscoverCategory.AUDIO
         val fileTypeToken = if (isAudioTab) "filetype:audio" else "filetype:video"
+        val defaultVideoTopics = listOf("earth", "nature", "ocean", "space", "science", "wildlife", "timelapse", "architecture")
+        val movieTopics = listOf("film", "cinema", "animation", "documentary")
+        val clipTopics = listOf("nature", "waterfall", "aurora", "clouds", "volcano")
+        val audioTopics = listOf("music", "piano", "guitar", "orchestra", "ambient")
         val topicTerm = when {
             searchQuery.isNotBlank() -> searchQuery.trim()
-            category == DiscoverCategory.FOR_YOU && interestProfile.topKeywords.isNotEmpty() ->
-                interestProfile.topKeywords.first()
-            category == DiscoverCategory.MOVIES -> "film"
-            category == DiscoverCategory.CLIPS -> "nature"
-            isAudioTab -> "music"
-            else -> "earth"
+            category == DiscoverCategory.FOR_YOU && interestProfile.topKeywords.isNotEmpty() -> {
+                val kws = interestProfile.topKeywords
+                kws[refreshSeq % kws.size]
+            }
+            category == DiscoverCategory.MOVIES -> movieTopics[refreshSeq % movieTopics.size]
+            category == DiscoverCategory.CLIPS -> clipTopics[refreshSeq % clipTopics.size]
+            isAudioTab -> audioTopics[refreshSeq % audioTopics.size]
+            else -> defaultVideoTopics[refreshSeq % defaultVideoTopics.size]
         }
         val query = "$topicTerm $fileTypeToken"
         val encodedQ = URLEncoder.encode(query, "UTF-8")
-        val offset = ((page - 1).coerceAtLeast(0)) * 10
+        val offset = if (page == 1 && searchQuery.isBlank()) {
+            (refreshSeq % 3) * 5
+        } else {
+            ((page - 1).coerceAtLeast(0)) * 10
+        }
         val apiUrl =
             "https://commons.wikimedia.org/w/api.php?action=query&generator=search" +
                 "&gsrnamespace=6&gsrsearch=$encodedQ&gsrlimit=10&gsroffset=$offset" +
@@ -164,7 +262,7 @@ class OpenMediaFeedRepository(
             .header("Accept", "application/json")
             .build()
 
-        return client.newCall(req).execute().use { resp ->
+        return feedClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@use emptyList()
             val root = JSONObject(resp.body?.string().orEmpty())
             val pages = root.optJSONObject("query")?.optJSONObject("pages") ?: return@use emptyList()
@@ -207,7 +305,9 @@ class OpenMediaFeedRepository(
                     mimeType = mime,
                     sizeBytes = size,
                     isAudioOnly = isAudio,
-                    qualityRank = if (isAudio) 128 else 720
+                    qualityRank = if (isAudio) 128 else 720,
+                    headers = mapOf("User-Agent" to WIKIMEDIA_UA),
+                    sourcePageUrl = wikiPage ?: mediaUrl
                 )
 
                 items += DiscoverMediaItem(
@@ -235,21 +335,25 @@ class OpenMediaFeedRepository(
         category: DiscoverCategory,
         searchQuery: String,
         interestProfile: InterestProfile,
-        page: Int
+        page: Int,
+        refreshSeq: Int = 0
     ): List<DiscoverMediaItem> {
         val liveQuery = buildArchiveQuery(category, searchQuery, interestProfile)
         val encodedQ = URLEncoder.encode(liveQuery, "UTF-8")
+        val sortOptions = listOf("downloads+desc", "week+desc", "avg_rating+desc")
+        val sortParam = if (searchQuery.isBlank()) sortOptions[refreshSeq % sortOptions.size] else "downloads+desc"
+        val effectivePage = if (page == 1 && searchQuery.isBlank()) 1 + (refreshSeq % 3) else page
         val apiUrl =
             "https://archive.org/advancedsearch.php?q=$encodedQ" +
                 "&fl[]=identifier,title,creator,downloads,mediatype,access-restricted-item" +
-                "&sort[]=downloads+desc&rows=12&page=$page&output=json"
+                "&sort[]=$sortParam&rows=12&page=$effectivePage&output=json"
 
         val req = Request.Builder()
             .url(apiUrl)
             .header("User-Agent", DownloadProber.DESKTOP_UA)
             .build()
 
-        return client.newCall(req).execute().use { resp ->
+        return feedClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@use emptyList()
             val bodyStr = resp.body?.string().orEmpty()
             val docs = JSONObject(bodyStr)
@@ -323,7 +427,8 @@ class OpenMediaFeedRepository(
                         mimeType = mime,
                         sizeBytes = size,
                         isAudioOnly = item.isAudioOnly,
-                        qualityRank = 720
+                        qualityRank = 720,
+                        sourcePageUrl = item.sourcePageUrl ?: item.directMediaUrl
                     )
                 )
                 optionsCache[item.id] = single
@@ -331,8 +436,33 @@ class OpenMediaFeedRepository(
             }
 
             if (item.youtubeVideoId != null) {
+                val ytWatchUrl = item.sourcePageUrl ?: "https://www.youtube.com/watch?v=${item.youtubeVideoId}"
+                val unifiedResolved = fallbackLinkResolver?.let { resolver ->
+                    runCatching { resolver.invoke(ytWatchUrl) }.getOrNull()
+                }
+                if (unifiedResolved != null && unifiedResolved.variants.isNotEmpty() && !unifiedResolved.isProtectedBlobSite) {
+                    val mapped = unifiedResolved.variants.map { v ->
+                        MediaDownloadOption(
+                            id = v.id,
+                            label = v.label,
+                            formatTag = v.formatTag,
+                            url = v.videoUrl,
+                            mimeType = v.mimeType,
+                            sizeBytes = v.sizeBytes,
+                            isAudioOnly = v.isAudioOnly,
+                            qualityRank = if (v.isAudioOnly) 20 else v.height.coerceAtLeast(360),
+                            audioUrl = v.audioUrl,
+                            streamKind = v.streamKind,
+                            headers = v.headers,
+                            sourcePageUrl = v.sourcePageUrl ?: ytWatchUrl
+                        )
+                    }
+                    optionsCache[item.id] = mapped
+                    return@withContext mapped
+                }
+
                 val ytStreams = runCatching {
-                    youtubeExtractor.extractPublicStreams("https://www.youtube.com/watch?v=${item.youtubeVideoId}")
+                    youtubeExtractor.extractPublicStreams(ytWatchUrl)
                 }.getOrNull()
                 if (ytStreams != null && ytStreams.variants.isNotEmpty()) {
                     val mapped = ytStreams.variants.map { v ->
@@ -347,7 +477,8 @@ class OpenMediaFeedRepository(
                             qualityRank = if (v.isAudioOnly) 20 else v.height.coerceAtLeast(360),
                             audioUrl = v.audioUrl,
                             streamKind = v.streamKind,
-                            headers = v.headers
+                            headers = v.headers,
+                            sourcePageUrl = ytWatchUrl
                         )
                     }
                     optionsCache[item.id] = mapped
@@ -384,7 +515,10 @@ class OpenMediaFeedRepository(
                     optionsCache[item.id] = openMatches
                     return@withContext openMatches
                 }
-                throw IllegalStateException("This video returned only ciphered/protected streams. Tap Watch Free (No Sign-In) or browse open-access MP4/MP3 feeds.")
+                throw IllegalStateException(
+                    unifiedResolved?.noticeMessage
+                        ?: "Guest stream could not be captured automatically. Tap Watch Free or IDM Browser to capture on playback."
+                )
             }
 
             val id = item.archiveIdentifier
@@ -464,6 +598,10 @@ class OpenMediaFeedRepository(
                         else -> "application/octet-stream"
                     }
 
+                    val archiveHeaders = mapOf(
+                        "Referer" to "https://archive.org/details/$id",
+                        "Origin" to "https://archive.org"
+                    )
                     options += MediaDownloadOption(
                         id = "${id}_$i",
                         label = label,
@@ -472,7 +610,9 @@ class OpenMediaFeedRepository(
                         mimeType = mime,
                         sizeBytes = size,
                         isAudioOnly = isAudio,
-                        qualityRank = rank
+                        qualityRank = rank,
+                        headers = archiveHeaders,
+                        sourcePageUrl = "https://archive.org/details/$id"
                     )
                 }
 
@@ -494,8 +634,72 @@ class OpenMediaFeedRepository(
             playbackCache[item.id]?.let { return@withContext it }
 
             if (item.youtubeVideoId != null) {
+                val ytWatchUrl = item.sourcePageUrl ?: "https://m.youtube.com/watch?v=${item.youtubeVideoId}"
+                val unifiedResolved = fallbackLinkResolver?.let { resolver ->
+                    runCatching { resolver.invoke(ytWatchUrl) }.getOrNull()
+                }
+                if (unifiedResolved != null && unifiedResolved.variants.isNotEmpty() && !unifiedResolved.isProtectedBlobSite) {
+                    val mappedOptions = unifiedResolved.variants.map { v ->
+                        MediaDownloadOption(
+                            id = v.id,
+                            label = v.label,
+                            formatTag = v.formatTag,
+                            url = v.videoUrl,
+                            mimeType = v.mimeType,
+                            sizeBytes = v.sizeBytes,
+                            isAudioOnly = v.isAudioOnly,
+                            qualityRank = if (v.isAudioOnly) 20 else v.height.coerceAtLeast(360),
+                            audioUrl = v.audioUrl,
+                            streamKind = v.streamKind,
+                            headers = v.headers,
+                            sourcePageUrl = v.sourcePageUrl ?: ytWatchUrl
+                        )
+                    }
+                    optionsCache[item.id] = mappedOptions
+                    val orderedYt = prioritizePlayableYouTubeOptions(mappedOptions, item.isAudioOnly)
+                    val verifiedYt = coroutineScope {
+                        orderedYt.take(4).map { opt ->
+                            async {
+                                val reachable = resolveReachableUrl(opt.url, opt.headers)
+                                reachable?.let { opt.copy(url = it) }
+                            }
+                        }.awaitAll().filterNotNull()
+                    }
+                    val ytResult = if (verifiedYt.isNotEmpty()) {
+                        val chosen = verifiedYt.first()
+                        val remaining = orderedYt.filter { cand -> verifiedYt.none { it.url == cand.url } }
+                        ResolvedPlaybackMedia(
+                            title = unifiedResolved.title.ifBlank { item.title },
+                            subtitle = "${item.creator} • ${chosen.label}",
+                            url = chosen.url,
+                            mimeType = chosen.mimeType,
+                            isAudioOnly = chosen.isAudioOnly,
+                            qualityOptions = verifiedYt + remaining,
+                            headers = chosen.headers,
+                            thumbnailUrl = unifiedResolved.thumbnailUrl ?: item.thumbnailUrl,
+                            sourcePageUrl = ytWatchUrl,
+                            preferWebFallback = false
+                        )
+                    } else {
+                        ResolvedPlaybackMedia(
+                            title = unifiedResolved.title.ifBlank { item.title },
+                            subtitle = "${item.creator} • Browser Stream",
+                            url = ytWatchUrl,
+                            mimeType = "text/html",
+                            isAudioOnly = false,
+                            qualityOptions = orderedYt,
+                            headers = emptyMap(),
+                            thumbnailUrl = unifiedResolved.thumbnailUrl ?: item.thumbnailUrl,
+                            sourcePageUrl = ytWatchUrl,
+                            preferWebFallback = true
+                        )
+                    }
+                    playbackCache[item.id] = ytResult
+                    return@withContext ytResult
+                }
+
                 val ytStreams = runCatching {
-                    youtubeExtractor.extractPublicStreams("https://www.youtube.com/watch?v=${item.youtubeVideoId}")
+                    youtubeExtractor.extractPublicStreams(ytWatchUrl)
                 }.getOrNull()
                 if (ytStreams != null && ytStreams.variants.isNotEmpty()) {
                     val mappedOptions = ytStreams.variants.map { v ->
@@ -510,35 +714,70 @@ class OpenMediaFeedRepository(
                             qualityRank = if (v.isAudioOnly) 20 else v.height.coerceAtLeast(360),
                             audioUrl = v.audioUrl,
                             streamKind = v.streamKind,
-                            headers = v.headers
+                            headers = v.headers,
+                            sourcePageUrl = ytWatchUrl
                         )
                     }
                     optionsCache[item.id] = mappedOptions
-                    val orderedYt = if (item.isAudioOnly) {
-                        mappedOptions.sortedByDescending { if (it.isAudioOnly) it.qualityRank else 0 }
-                    } else {
-                        val directPreferred = mappedOptions.filter { !it.isAudioOnly && it.qualityRank <= 1080 }
-                        (directPreferred + mappedOptions.filterNot { it in directPreferred }).ifEmpty { mappedOptions }
+                    val orderedYt = prioritizePlayableYouTubeOptions(mappedOptions, item.isAudioOnly)
+                    val verifiedYt = coroutineScope {
+                        orderedYt.take(4).map { opt ->
+                            async {
+                                val reachable = resolveReachableUrl(opt.url, opt.headers)
+                                reachable?.let { opt.copy(url = it) }
+                            }
+                        }.awaitAll().filterNotNull()
                     }
-                    val chosen = orderedYt.first()
-                    val ytResult = ResolvedPlaybackMedia(
-                        title = ytStreams.title.ifBlank { item.title },
-                        subtitle = "${ytStreams.author.ifBlank { item.creator }} • ${chosen.label}",
-                        url = chosen.url,
-                        mimeType = chosen.mimeType,
-                        isAudioOnly = chosen.isAudioOnly,
-                        qualityOptions = orderedYt,
-                        headers = chosen.headers,
-                        thumbnailUrl = ytStreams.thumbnailUrl ?: item.thumbnailUrl,
-                        sourcePageUrl = item.sourcePageUrl ?: "https://m.youtube.com/watch?v=${item.youtubeVideoId}"
-                    )
+                    val ytResult = if (verifiedYt.isNotEmpty()) {
+                        val chosen = verifiedYt.first()
+                        val remaining = orderedYt.filter { cand -> verifiedYt.none { it.url == cand.url } }
+                        ResolvedPlaybackMedia(
+                            title = ytStreams.title.ifBlank { item.title },
+                            subtitle = "${ytStreams.author.ifBlank { item.creator }} • ${chosen.label}",
+                            url = chosen.url,
+                            mimeType = chosen.mimeType,
+                            isAudioOnly = chosen.isAudioOnly,
+                            qualityOptions = verifiedYt + remaining,
+                            headers = chosen.headers,
+                            thumbnailUrl = ytStreams.thumbnailUrl ?: item.thumbnailUrl,
+                            sourcePageUrl = ytWatchUrl,
+                            preferWebFallback = false
+                        )
+                    } else {
+                        ResolvedPlaybackMedia(
+                            title = ytStreams.title.ifBlank { item.title },
+                            subtitle = "${ytStreams.author.ifBlank { item.creator }} • Browser Stream",
+                            url = ytWatchUrl,
+                            mimeType = "text/html",
+                            isAudioOnly = false,
+                            qualityOptions = orderedYt,
+                            headers = emptyMap(),
+                            thumbnailUrl = ytStreams.thumbnailUrl ?: item.thumbnailUrl,
+                            sourcePageUrl = ytWatchUrl,
+                            preferWebFallback = true
+                        )
+                    }
                     playbackCache[item.id] = ytResult
                     return@withContext ytResult
                 }
-                throw IllegalStateException("Opening in No-Sign-In YouTube Player")
+
+                val webFallback = ResolvedPlaybackMedia(
+                    title = item.title,
+                    subtitle = "${item.creator} • Browser Stream",
+                    url = ytWatchUrl,
+                    mimeType = "text/html",
+                    isAudioOnly = false,
+                    qualityOptions = emptyList(),
+                    headers = emptyMap(),
+                    thumbnailUrl = item.thumbnailUrl,
+                    sourcePageUrl = ytWatchUrl,
+                    preferWebFallback = true
+                )
+                playbackCache[item.id] = webFallback
+                return@withContext webFallback
             }
 
-            val options = resolveDownloadOptions(item)
+            val options = runCatching { resolveDownloadOptions(item) }.getOrElse { emptyList() }
             val ordered = if (item.isAudioOnly) {
                 options.sortedByDescending { if (it.isAudioOnly) it.qualityRank else 0 }
             } else {
@@ -565,7 +804,7 @@ class OpenMediaFeedRepository(
 
             // Probe top candidates in parallel for fast responsiveness
             val resolvedOptions = coroutineScope {
-                ordered.take(5).map { opt ->
+                ordered.take(10).map { opt ->
                     async {
                         val effectiveHdrs = opt.headers.ifEmpty { playbackHeaders }
                         val finalUrl = resolveReachableUrl(opt.url, effectiveHdrs)
@@ -574,12 +813,73 @@ class OpenMediaFeedRepository(
                 }.awaitAll().filterNotNull()
             }
 
-            if (resolvedOptions.isEmpty() && item.archiveIdentifier != null) {
-                throw IllegalStateException("Host blocked direct stream (HTTP 403). Open in Built-in Browser to watch & sniff.")
+            if (resolvedOptions.isEmpty() && !item.sourcePageUrl.isNullOrBlank()) {
+                val resolvedPage = fallbackLinkResolver?.let { resolver ->
+                    runCatching { resolver.invoke(item.sourcePageUrl) }.getOrNull()
+                }
+                if (resolvedPage != null && resolvedPage.variants.isNotEmpty() && !resolvedPage.isProtectedBlobSite) {
+                    val fallbackOpts = resolvedPage.variants.map { v ->
+                        MediaDownloadOption(
+                            id = v.id,
+                            label = v.label,
+                            formatTag = v.formatTag,
+                            url = v.videoUrl,
+                            mimeType = v.mimeType,
+                            sizeBytes = v.sizeBytes,
+                            isAudioOnly = v.isAudioOnly,
+                            qualityRank = if (v.isAudioOnly) 20 else v.height.coerceAtLeast(360),
+                            audioUrl = v.audioUrl,
+                            streamKind = v.streamKind,
+                            headers = v.headers,
+                            sourcePageUrl = item.sourcePageUrl
+                        )
+                    }
+                    val chosen = fallbackOpts.first()
+                    val fallbackPlayback = ResolvedPlaybackMedia(
+                        title = item.title,
+                        subtitle = "${item.creator} • ${chosen.label}",
+                        url = chosen.url,
+                        mimeType = chosen.mimeType,
+                        isAudioOnly = chosen.isAudioOnly,
+                        qualityOptions = fallbackOpts,
+                        headers = chosen.headers,
+                        thumbnailUrl = item.thumbnailUrl,
+                        sourcePageUrl = item.sourcePageUrl
+                    )
+                    playbackCache[item.id] = fallbackPlayback
+                    return@withContext fallbackPlayback
+                }
             }
 
-            val candidates = if (resolvedOptions.isNotEmpty()) resolvedOptions else ordered
-            val chosen = candidates.first()
+            if (resolvedOptions.isEmpty()) {
+                val unverifiedFirst = ordered.firstOrNull()
+                val fallbackUrl = unverifiedFirst?.url ?: item.directMediaUrl ?: item.sourcePageUrl
+                if (!fallbackUrl.isNullOrBlank()) {
+                    val useWebDirectly = !item.sourcePageUrl.isNullOrBlank() &&
+                        (unverifiedFirst == null || fallbackUrl == item.sourcePageUrl)
+                    val webPlayback = ResolvedPlaybackMedia(
+                        title = item.title,
+                        subtitle = if (useWebDirectly) "${item.creator} • Browser Stream" else "${item.creator} • ${unverifiedFirst?.label ?: "Stream"}",
+                        url = fallbackUrl,
+                        mimeType = if (useWebDirectly) "text/html" else (unverifiedFirst?.mimeType ?: "video/mp4"),
+                        isAudioOnly = if (useWebDirectly) false else (unverifiedFirst?.isAudioOnly ?: item.isAudioOnly),
+                        qualityOptions = ordered,
+                        headers = unverifiedFirst?.headers?.ifEmpty { playbackHeaders } ?: playbackHeaders,
+                        thumbnailUrl = item.thumbnailUrl,
+                        sourcePageUrl = item.sourcePageUrl ?: fallbackUrl,
+                        preferWebFallback = useWebDirectly
+                    )
+                    playbackCache[item.id] = webPlayback
+                    return@withContext webPlayback
+                }
+                val err = AppErrorHandler.record(
+                    source = "Discover Playback",
+                    rawMessage = "Stream host blocked or timed out for ${item.title}"
+                )
+                throw IllegalStateException("${err.title}. Open in Built-in Browser to watch & sniff.")
+            }
+
+            val chosen = resolvedOptions.first()
 
             val result = ResolvedPlaybackMedia(
                 title = item.title,
@@ -587,7 +887,7 @@ class OpenMediaFeedRepository(
                 url = chosen.url,
                 mimeType = chosen.mimeType,
                 isAudioOnly = chosen.isAudioOnly,
-                qualityOptions = candidates,
+                qualityOptions = resolvedOptions,
                 headers = chosen.headers.ifEmpty { playbackHeaders },
                 thumbnailUrl = item.thumbnailUrl,
                 sourcePageUrl = item.sourcePageUrl
@@ -596,43 +896,40 @@ class OpenMediaFeedRepository(
             result
         }
 
+    private fun prioritizePlayableYouTubeOptions(
+        mappedOptions: List<MediaDownloadOption>,
+        audioOnly: Boolean
+    ): List<MediaDownloadOption> {
+        if (audioOnly) {
+            return mappedOptions.sortedByDescending { if (it.isAudioOnly) it.qualityRank else 0 }
+        }
+        // Prefer single-stream Progressive or HLS <= 1080p for instant ExoPlayer buffering; keep DASH_MUXED as secondary options
+        val singleStream = mappedOptions.filter {
+            !it.isAudioOnly && it.audioUrl.isNullOrBlank() &&
+                (it.streamKind == StreamKind.PROGRESSIVE || it.streamKind == StreamKind.HLS)
+        }.sortedByDescending { it.qualityRank.coerceAtMost(720) }
+        val muxed = mappedOptions.filter { !it.isAudioOnly && it !in singleStream && it.qualityRank <= 1080 }
+        val others = mappedOptions.filter { it !in singleStream && it !in muxed }
+        return (singleStream + muxed + others).ifEmpty { mappedOptions }
+    }
+
     private fun resolveReachableUrl(
         url: String,
         headers: Map<String, String> = emptyMap()
     ): String? {
         return runCatching {
-            val rangeBuilder = Request.Builder()
-                .url(url)
-                .get()
-                .header("Range", "bytes=0-63")
-                .header("User-Agent", headers["User-Agent"] ?: DownloadProber.DESKTOP_UA)
-                .header("Accept", "*/*")
-            headers.forEach { (k, v) ->
-                if (k.isNotBlank() && v.isNotBlank() && !k.equals("User-Agent", true)) {
-                    rangeBuilder.header(k, v)
-                }
-            }
-
-            client.newCall(rangeBuilder.build()).execute().use { resp ->
-                if (resp.code in 200..299 || resp.code == 206) {
+            DownloadProber.executeResilientCall(
+                url = url,
+                headers = headers,
+                rangeHeader = "bytes=0-63",
+                includeChunkedFallback = false,
+                primaryClient = client
+            ).use { resp ->
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                if ((resp.code in 200..299 || resp.code == 206) && !contentType.contains("text/html")) {
                     return@use resp.request.url.toString()
                 }
-                if (resp.code == 403 || resp.code == 404 || resp.code == 410) {
-                    return@use null
-                }
-                val plainBuilder = Request.Builder()
-                    .url(url)
-                    .get()
-                    .header("User-Agent", headers["User-Agent"] ?: DownloadProber.DESKTOP_UA)
-                    .header("Accept", "*/*")
-                headers.forEach { (k, v) ->
-                    if (k.isNotBlank() && v.isNotBlank() && !k.equals("User-Agent", true)) {
-                        plainBuilder.header(k, v)
-                    }
-                }
-                client.newCall(plainBuilder.build()).execute().use { r2 ->
-                    if (r2.code in 200..299) r2.request.url.toString() else null
-                }
+                null
             }
         }.getOrNull()
     }

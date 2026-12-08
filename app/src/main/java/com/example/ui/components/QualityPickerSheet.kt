@@ -76,9 +76,13 @@ fun UnifiedQualityPickerSheet(
     isProtectedBlobSite: Boolean,
     noticeMessage: String?,
     defaultSegments: Int,
+    resolvingStageText: String = "Parsing video resolutions (1080p, 720p, 360p) and audio tracks...",
     onRescan: (() -> Unit)? = null,
+    onWatchFree: (() -> Unit)? = null,
     onSearchOpenMedia: ((String) -> Unit)? = null,
     onOpenInBrowser: (() -> Unit)? = null,
+    onPlayToCapture: (() -> Unit)? = null,
+    onReloadCleanMode: (() -> Unit)? = null,
     onPreviewVariant: (ResolvedMediaVariant) -> Unit,
     onDownloadVariant: (ResolvedMediaVariant, Int, Boolean) -> Unit,
     onDismiss: () -> Unit
@@ -189,7 +193,7 @@ fun UnifiedQualityPickerSheet(
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                         Text(
-                            text = "Parsing video resolutions (1080p, 720p, 360p) and audio tracks...",
+                            text = resolvingStageText,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -242,34 +246,90 @@ fun UnifiedQualityPickerSheet(
                             )
                         }
                         if (variants.isEmpty()) {
-                            Row(
+                            Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                if (onOpenInBrowser != null) {
-                                    GradientActionButton(
-                                        onClick = onOpenInBrowser,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(48.dp)
-                                            .testTag("quality_open_browser_button")
-                                    ) {
-                                        Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("IDM Browser", maxLines = 1)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (onWatchFree != null) {
+                                        GradientActionButton(
+                                            onClick = onWatchFree,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("quality_watch_free_button")
+                                        ) {
+                                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Watch Free", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    } else if (onPlayToCapture != null) {
+                                        GradientActionButton(
+                                            onClick = onPlayToCapture,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("quality_play_to_capture_button")
+                                        ) {
+                                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Play & Capture", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    if (onOpenInBrowser != null) {
+                                        if (onWatchFree == null && onPlayToCapture == null) {
+                                            GradientActionButton(
+                                                onClick = onOpenInBrowser,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("quality_open_browser_button")
+                                            ) {
+                                                Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("IDM Browser", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = onOpenInBrowser,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("quality_open_browser_button")
+                                            ) {
+                                                Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("IDM Browser", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                    } else if (onReloadCleanMode != null) {
+                                        OutlinedButton(
+                                            onClick = onReloadCleanMode,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("quality_reload_clean_button")
+                                        ) {
+                                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Clean Mode", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
                                     }
                                 }
-                                if (onSearchOpenMedia != null) {
+                                if (onSearchOpenMedia != null && onWatchFree == null) {
                                     OutlinedButton(
                                         onClick = { onSearchOpenMedia(title) },
                                         modifier = Modifier
-                                            .weight(1f)
+                                            .fillMaxWidth()
                                             .height(48.dp)
                                             .testTag("quality_search_discover_button")
                                     ) {
                                         Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("Open Media", maxLines = 1)
+                                        Text("Search Open Media", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
@@ -352,7 +412,7 @@ fun UnifiedQualityPickerSheet(
                                 IconButton(
                                     onClick = { onPreviewVariant(variant) },
                                     modifier = Modifier
-                                        .size(40.dp)
+                                        .size(48.dp)
                                         .testTag("preview_variant_${variant.id}")
                                 ) {
                                     Icon(

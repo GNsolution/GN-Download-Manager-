@@ -17,7 +17,10 @@ import com.example.data.repo.DownloadRepository
 import com.example.media.AndroidMediaStudioEngine
 import com.example.media.ResolvedMediaVariant
 import com.example.media.StreamKind
+import com.example.nativeengine.MediaMagicType
+import com.example.nativeengine.NativeTransferBridge
 import com.example.security.UrlSecurityValidator
+import com.example.util.AppErrorHandler
 import com.example.util.FormatUtils
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
@@ -59,17 +62,34 @@ class MultiSegmentDownloadEngine(
     private val storageExporter: StorageExporter,
     private val mediaStudioEngine: AndroidMediaStudioEngine = AndroidMediaStudioEngine(context, storageExporter),
     private val prober: DownloadProber = DownloadProber(),
-    private val okHttpClient: OkHttpClient = DownloadProber.defaultOkHttpClient()
+    private val okHttpClient: OkHttpClient = DownloadProber.defaultOkHttpClient(),
+    private val chromiumStreamBridge: ChromiumStreamBridge? = null
 ) {
+    var streamRefresher: (suspend (DownloadTaskEntity) -> RefreshedStreamTarget?)? = null
+
+    private val _engineModes = MutableStateFlow<Map<Long, String>>(emptyMap())
+    val engineModes: StateFlow<Map<Long, String>> = _engineModes.asStateFlow()
+
+    private fun updateEngineMode(taskId: Long, label: String?) {
+        val current = _engineModes.value.toMutableMap()
+        if (label == null) current.remove(taskId) else current[taskId] = label
+        _engineModes.value = current
+    }
+
     private val hlsAndSplitExecutor by lazy {
         HlsAndSplitTransferExecutor(
             okHttpClient = okHttpClient,
             repository = repository,
             storageExporter = storageExporter,
-            mediaStudioEngine = mediaStudioEngine
+            mediaStudioEngine = mediaStudioEngine,
+            streamRefresher = { task -> streamRefresher?.invoke(task) },
+            chromiumStreamBridge = chromiumStreamBridge,
+            onEngineModeChanged = { id, label -> updateEngineMode(id, label) }
         )
     }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + AppErrorHandler.createCoroutineExceptionHandler("DownloadEngine")
+    )
     private val activeJobs = ConcurrentHashMap<Long, Job>()
     private val activeSpeeds = ConcurrentHashMap<Long, Long>()
     private val activeNames = ConcurrentHashMap<Long, String>()
@@ -130,7 +150,9 @@ class MultiSegmentDownloadEngine(
                 customFileName = finalName,
                 requestedSegments = requestedSegments,
                 requestHeaders = variant.headers,
-                extractAudioAfterDownload = extractAudioAfterDownload && !variant.isAudioOnly
+                extractAudioAfterDownload = extractAudioAfterDownload && !variant.isAudioOnly,
+                sourcePageUrl = variant.sourcePageUrl,
+                preferredHeight = variant.height
             )
         }
 
@@ -166,7 +188,9 @@ class MultiSegmentDownloadEngine(
             taskMode = mode,
             audioSourceUrl = variant.audioUrl,
             extractAudioAfterDownload = extractAudioAfterDownload && !variant.isAudioOnly,
-            headersJson = encodeHeadersJson(variant.headers)
+            headersJson = encodeHeadersJson(variant.headers),
+            sourcePageUrl = variant.sourcePageUrl,
+            preferredHeight = variant.height
         )
         val taskId = repository.createTask(task, emptyList())
         startTask(taskId)
@@ -179,7 +203,9 @@ class MultiSegmentDownloadEngine(
         requestedSegments: Int? = null,
         preProbed: UrlProbeResult? = null,
         requestHeaders: Map<String, String> = emptyMap(),
-        extractAudioAfterDownload: Boolean = false
+        extractAudioAfterDownload: Boolean = false,
+        sourcePageUrl: String? = null,
+        preferredHeight: Int = 0
     ): Long {
         if (requestHeaders.isNotEmpty()) {
             cachedHeaders[url] = requestHeaders
@@ -207,7 +233,9 @@ class MultiSegmentDownloadEngine(
                 errorMessage = if (safeTarget) null else "Only public HTTP and HTTPS URLs are supported.",
                 taskMode = DownloadTaskMode.HLS_MERGE,
                 extractAudioAfterDownload = extractAudioAfterDownload,
-                headersJson = encodeHeadersJson(requestHeaders)
+                headersJson = encodeHeadersJson(requestHeaders),
+                sourcePageUrl = sourcePageUrl,
+                preferredHeight = preferredHeight
             )
             val taskId = repository.createTask(task, emptyList())
             if (safeTarget) {
@@ -217,8 +245,9 @@ class MultiSegmentDownloadEngine(
         }
 
         val probe = preProbed ?: prober.probe(url, requestHeaders)
-        if (requestHeaders.isNotEmpty()) {
-            cachedHeaders[probe.finalUrl] = requestHeaders
+        val effectiveStoredHeaders = probe.effectiveHeaders.ifEmpty { requestHeaders }
+        if (effectiveStoredHeaders.isNotEmpty()) {
+            cachedHeaders[probe.finalUrl] = effectiveStoredHeaders
         }
         val segmentTarget = (requestedSegments ?: prefs.defaultSegmentCount).coerceIn(1, 8)
         val effectiveSegments = if (probe.supportsRange && probe.totalBytes >= MIN_SPLIT_BYTES) {
@@ -228,6 +257,10 @@ class MultiSegmentDownloadEngine(
         }
         val finalName = customFileName?.takeIf { it.isNotBlank() } ?: probe.fileName
         val tempFile = storageExporter.createPartialFile(finalName)
+
+        val canAutoRefreshExpired = probe.error != null &&
+            probe.statusCode in HlsAndSplitTransferExecutor.EXPIRED_HTTP_CODES &&
+            (!sourcePageUrl.isNullOrBlank() || chromiumStreamBridge != null)
 
         val task = DownloadTaskEntity(
             url = probe.finalUrl,
@@ -241,19 +274,26 @@ class MultiSegmentDownloadEngine(
             status = DownloadStatus.QUEUED,
             localTempPath = tempFile.absolutePath,
             outputUri = null,
-            errorMessage = probe.error,
+            errorMessage = if (canAutoRefreshExpired) null else probe.error,
             taskMode = DownloadTaskMode.DIRECT,
             extractAudioAfterDownload = extractAudioAfterDownload,
-            headersJson = encodeHeadersJson(requestHeaders)
+            headersJson = encodeHeadersJson(effectiveStoredHeaders),
+            sourcePageUrl = sourcePageUrl,
+            preferredHeight = preferredHeight
         )
 
         val segments = buildSegments(0L, probe.totalBytes, effectiveSegments)
         val taskId = repository.createTask(task, segments)
 
-        if (probe.error == null) {
+        if (probe.error == null || canAutoRefreshExpired) {
             startTask(taskId)
         } else {
-            repository.updateTaskStatus(taskId, DownloadStatus.FAILED, probe.error)
+            val classified = AppErrorHandler.record(
+                source = "Download Probe",
+                rawMessage = probe.error,
+                httpCode = probe.statusCode.takeIf { it > 0 }
+            )
+            repository.updateTaskStatus(taskId, DownloadStatus.FAILED, classified.toCompactMessage())
         }
         return taskId
     }
@@ -281,16 +321,18 @@ class MultiSegmentDownloadEngine(
             } catch (_: CancellationException) {
                 // Handled by pause/cancel methods
             } catch (e: Exception) {
+                val classified = AppErrorHandler.record("Download Engine", e)
                 repository.updateTaskStatus(
                     taskId,
                     DownloadStatus.FAILED,
-                    e.message ?: "Unexpected transfer failure"
+                    classified.toCompactMessage()
                 )
             } finally {
                 activeJobs.remove(taskId)
                 activeSpeeds.remove(taskId)
                 activeNames.remove(taskId)
                 activeProgress.remove(taskId)
+                updateEngineMode(taskId, null)
                 emitSummary()
             }
         }
@@ -303,6 +345,7 @@ class MultiSegmentDownloadEngine(
             activeSpeeds.remove(taskId)
             activeNames.remove(taskId)
             activeProgress.remove(taskId)
+            updateEngineMode(taskId, null)
             val data = repository.getTaskWithSegments(taskId)
             if (data != null && data.task.status != DownloadStatus.COMPLETED) {
                 data.segments.filter { it.status == SegmentStatus.ACTIVE }.forEach { seg ->
@@ -332,6 +375,7 @@ class MultiSegmentDownloadEngine(
             activeSpeeds.remove(taskId)
             activeNames.remove(taskId)
             activeProgress.remove(taskId)
+            updateEngineMode(taskId, null)
             val data = repository.getTaskWithSegments(taskId)
             if (data != null) {
                 val partialFile = File(data.task.localTempPath)
@@ -353,187 +397,430 @@ class MultiSegmentDownloadEngine(
     }
 
     private suspend fun executeTask(taskId: Long, prefs: EnginePreferences) {
-        var taskWithSegments = repository.getTaskWithSegments(taskId) ?: return
-        var task = taskWithSegments.task
-        if (!UrlSecurityValidator.isSafeNetworkTarget(task.url)) {
-            repository.updateTaskStatus(taskId, DownloadStatus.FAILED, "Blocked restricted or unsafe URL.")
-            return
-        }
-        val persistedHeaders = cachedHeaders[task.url] ?: parseHeadersJson(task.headersJson)
-        if (persistedHeaders.isNotEmpty()) {
-            cachedHeaders[task.url] = persistedHeaders
-        }
+        var refreshesRemaining = 2
+        while (true) {
+            var taskWithSegments = repository.getTaskWithSegments(taskId) ?: return
+            var task = taskWithSegments.task
+            if (!UrlSecurityValidator.isSafeNetworkTarget(task.url)) {
+                repository.updateTaskStatus(taskId, DownloadStatus.FAILED, "Blocked restricted or unsafe URL.")
+                return
+            }
+            if (com.example.browser.SnifferUrlMatcher.isSabrOrUmpEnvelopeUrl(task.url) ||
+                com.example.browser.SnifferUrlMatcher.isSabrOrUmpMime(task.mimeType)
+            ) {
+                repository.updateTaskStatus(
+                    taskId,
+                    DownloadStatus.FAILED,
+                    "Skipped non-media UMP/SABR control stream. Pick a video resolution (e.g. 720p/360p) instead."
+                )
+                return
+            }
+            val persistedHeaders = cachedHeaders[task.url] ?: parseHeadersJson(task.headersJson)
+            if (persistedHeaders.isNotEmpty()) {
+                cachedHeaders[task.url] = persistedHeaders
+            }
 
-        if (task.taskMode == DownloadTaskMode.HLS_MERGE || task.taskMode == DownloadTaskMode.SPLIT_MUX) {
-            repository.updateTaskStatus(taskId, DownloadStatus.ACTIVE, null)
-            activeNames[taskId] = task.fileName
-            emitSummary()
+            if (task.taskMode == DownloadTaskMode.HLS_MERGE || task.taskMode == DownloadTaskMode.SPLIT_MUX) {
+                repository.updateTaskStatus(taskId, DownloadStatus.ACTIVE, null)
+                activeNames[taskId] = task.fileName
+                emitSummary()
 
-            val outcome = if (task.taskMode == DownloadTaskMode.HLS_MERGE) {
-                hlsAndSplitExecutor.executeHlsMerge(task, persistedHeaders) { _, speed, pct ->
-                    activeSpeeds[taskId] = speed
-                    activeProgress[taskId] = pct
-                    emitSummary()
+                val outcome = if (task.taskMode == DownloadTaskMode.HLS_MERGE) {
+                    hlsAndSplitExecutor.executeHlsMerge(task, persistedHeaders) { _, speed, pct ->
+                        activeSpeeds[taskId] = speed
+                        activeProgress[taskId] = pct
+                        emitSummary()
+                    }
+                } else {
+                    hlsAndSplitExecutor.executeSplitMux(task, persistedHeaders) { _, speed, pct ->
+                        activeSpeeds[taskId] = speed
+                        activeProgress[taskId] = pct
+                        emitSummary()
+                    }
                 }
-            } else {
-                hlsAndSplitExecutor.executeSplitMux(task, persistedHeaders) { _, speed, pct ->
-                    activeSpeeds[taskId] = speed
-                    activeProgress[taskId] = pct
-                    emitSummary()
+
+                if (task.extractAudioAfterDownload && !task.mimeType.startsWith("audio/")) {
+                    runCatching {
+                        extractAndRegisterAudio(outcome.outputUri, task.fileName)
+                    }
+                }
+                repository.markTaskCompleted(
+                    taskId = taskId,
+                    totalBytes = outcome.finalSizeBytes,
+                    outputUri = outcome.outputUri.toString()
+                )
+                return
+            }
+
+            var skipOkHttpReprobe = false
+            // Re-probe if size wasn't resolved yet
+            if (task.totalBytes <= 0L) {
+                repository.updateTaskStatus(taskId, DownloadStatus.PROBING, null)
+                val headers = persistedHeaders
+                val probed = prober.probe(task.url, headers)
+                val effectiveHdrs = probed.effectiveHeaders.ifEmpty { headers }
+                if (effectiveHdrs.isNotEmpty()) {
+                    cachedHeaders[probed.finalUrl] = effectiveHdrs
+                }
+                if (probed.error != null) {
+                    if (probed.statusCode in HlsAndSplitTransferExecutor.EXPIRED_HTTP_CODES) {
+                        if (chromiumStreamBridge != null) {
+                            skipOkHttpReprobe = true
+                        } else if (refreshesRemaining > 0 && !task.sourcePageUrl.isNullOrBlank()) {
+                            val refreshed = refreshTaskStreamUrl(task, effectiveHdrs)
+                            if (refreshed != null) {
+                                refreshesRemaining--
+                                continue
+                            }
+                        }
+                    }
+                    if (!skipOkHttpReprobe) {
+                        val classified = AppErrorHandler.record(
+                            source = "Download Re-probe",
+                            rawMessage = probed.error,
+                            httpCode = probed.statusCode.takeIf { it > 0 }
+                        )
+                        repository.updateTaskStatus(taskId, DownloadStatus.FAILED, classified.toCompactMessage())
+                        return
+                    }
+                } else {
+                    val newSegCount = if (probed.supportsRange && probed.totalBytes >= MIN_SPLIT_BYTES) {
+                        task.segmentCount
+                    } else 1
+                    val updated = task.copy(
+                        url = probed.finalUrl,
+                        totalBytes = probed.totalBytes,
+                        supportsRange = probed.supportsRange,
+                        segmentCount = newSegCount,
+                        headersJson = encodeHeadersJson(effectiveHdrs)
+                    )
+                    repository.updateTask(updated)
+                    if (taskWithSegments.segments.isEmpty()) {
+                        repository.replaceSegments(taskId, buildSegments(taskId, probed.totalBytes, newSegCount))
+                    }
+                    taskWithSegments = repository.getTaskWithSegments(taskId) ?: return
+                    task = taskWithSegments.task
                 }
             }
 
+            val candidateTemp = File(task.localTempPath)
+            val tempFile = if (storageExporter.isConfinedPartialFile(candidateTemp)) {
+                candidateTemp
+            } else {
+                storageExporter.createPartialFile(task.fileName)
+            }.apply {
+                parentFile?.mkdirs()
+            }
+
+            if (skipOkHttpReprobe && chromiumStreamBridge != null) {
+                val bridgeRes = runCatching {
+                    downloadDirectViaChromiumBridge(task, tempFile, persistedHeaders)
+                }
+                if (bridgeRes.isSuccess) {
+                    val actualSize = bridgeRes.getOrThrow().coerceAtLeast(tempFile.length())
+                    if (NativeTransferBridge.inspectFileMagic(tempFile) == MediaMagicType.HTML ||
+                        isUndersizedMediaPayload(task, actualSize)
+                    ) {
+                        tempFile.delete()
+                        if (refreshesRemaining > 0 && !task.sourcePageUrl.isNullOrBlank()) {
+                            val refreshed = refreshTaskStreamUrl(task, persistedHeaders)
+                            if (refreshed != null) {
+                                refreshesRemaining--
+                                continue
+                            }
+                        }
+                        throw IOException("Downloaded payload too small ($actualSize B) — stream host returned an error envelope")
+                    }
+                    val exportedUri = storageExporter.exportCompletedFile(
+                        tempFile = tempFile,
+                        fileName = task.fileName,
+                        mimeType = task.mimeType
+                    )
+                    if (task.extractAudioAfterDownload && !task.mimeType.startsWith("audio/")) {
+                        runCatching { extractAndRegisterAudio(exportedUri, task.fileName) }
+                    }
+                    repository.markTaskCompleted(
+                        taskId = taskId,
+                        totalBytes = actualSize.coerceAtLeast(1L),
+                        outputUri = exportedUri.toString()
+                    )
+                    return
+                } else {
+                    val bridgeErr = bridgeRes.exceptionOrNull()
+                    if (bridgeErr is CancellationException) throw bridgeErr
+                    if (bridgeErr is HttpStreamExpiredException && refreshesRemaining > 0 && !task.sourcePageUrl.isNullOrBlank()) {
+                        val refreshed = refreshTaskStreamUrl(task, persistedHeaders)
+                        if (refreshed != null) {
+                            refreshesRemaining--
+                            continue
+                        }
+                    }
+                    throw bridgeErr ?: IOException("Chromium bridge transfer failed")
+                }
+            }
+
+            if (task.totalBytes > 0L) {
+                NativeTransferBridge.preallocateFile(tempFile, task.totalBytes)
+            }
+
+            val segments = taskWithSegments.segments.sortedBy { it.segmentIndex }
+            if (segments.isEmpty()) {
+                val fallbackSeg = buildSegments(taskId, task.totalBytes, 1)
+                repository.replaceSegments(taskId, fallbackSeg)
+                taskWithSegments = repository.getTaskWithSegments(taskId) ?: return
+            }
+
+            val currentSegments = taskWithSegments.segments.sortedBy { it.segmentIndex }
+            val segmentBytes = AtomicLongArray(currentSegments.size)
+            currentSegments.forEachIndexed { idx, seg ->
+                segmentBytes.set(idx, seg.downloadedBytes)
+            }
+
+            repository.updateTaskStatus(taskId, DownloadStatus.ACTIVE, null)
+            updateEngineMode(taskId, if (NativeTransferBridge.isNativeLoaded) "C++ JNI" else "DIRECT")
+            activeNames[taskId] = task.fileName
+            emitSummary()
+
+            var expiredException: HttpStreamExpiredException? = null
+            // Progress reporter coroutine
+            coroutineScope {
+                val monitorJob = launch {
+                    var lastBytes = sumAtomic(segmentBytes)
+                    var lastTime = System.currentTimeMillis()
+                    while (isActive) {
+                        delay(400L)
+                        val now = System.currentTimeMillis()
+                        val currentTotal = sumAtomic(segmentBytes)
+                        val dt = (now - lastTime).coerceAtLeast(1L)
+                        val speed = ((currentTotal - lastBytes).coerceAtLeast(0L) * 1000L) / dt
+                        lastBytes = currentTotal
+                        lastTime = now
+
+                        repository.updateTaskProgress(taskId, currentTotal, speed)
+                        currentSegments.forEachIndexed { idx, seg ->
+                            val cur = segmentBytes.get(idx)
+                            val targetSize = if (seg.endByte >= seg.startByte) seg.endByte - seg.startByte + 1 else -1L
+                            val segStatus = when {
+                                targetSize > 0L && cur >= targetSize -> SegmentStatus.COMPLETED
+                                else -> SegmentStatus.ACTIVE
+                            }
+                            repository.updateSegmentProgress(seg.id, cur, segStatus)
+                        }
+
+                        activeSpeeds[taskId] = speed
+                        activeProgress[taskId] = if (task.totalBytes > 0L) {
+                            ((currentTotal * 100L) / task.totalBytes).toInt().coerceIn(0, 100)
+                        } else 0
+                        emitSummary()
+                    }
+                }
+
+                try {
+                    val workerResults = currentSegments.mapIndexed { idx, seg ->
+                        async(Dispatchers.IO) {
+                            downloadSegmentWithRetry(
+                                task = task,
+                                segment = seg,
+                                segmentIndex = idx,
+                                segmentBytes = segmentBytes,
+                                tempFile = tempFile,
+                                headers = persistedHeaders,
+                                maxRetries = prefs.autoRetryCount
+                            )
+                        }
+                    }
+                    workerResults.awaitAll()
+                } catch (exp: HttpStreamExpiredException) {
+                    expiredException = exp
+                } finally {
+                    monitorJob.cancel()
+                }
+            }
+
+            if (expiredException != null) {
+                currentSegments.forEachIndexed { idx, seg ->
+                    val cur = segmentBytes.get(idx)
+                    val targetSize = if (seg.endByte >= seg.startByte) seg.endByte - seg.startByte + 1 else -1L
+                    val segStatus = if (targetSize > 0L && cur >= targetSize) SegmentStatus.COMPLETED else SegmentStatus.PAUSED
+                    repository.updateSegmentProgress(seg.id, cur, segStatus)
+                }
+                repository.updateTaskProgress(taskId, sumAtomic(segmentBytes), 0L)
+
+                if (chromiumStreamBridge != null) {
+                    val bridgeAttempt = runCatching {
+                        downloadDirectViaChromiumBridge(task, tempFile, persistedHeaders)
+                    }
+                    if (bridgeAttempt.isSuccess) {
+                        val finalSize = bridgeAttempt.getOrThrow().coerceAtLeast(tempFile.length()).coerceAtLeast(1L)
+                        currentSegments.forEachIndexed { idx, seg ->
+                            val targetSize = if (seg.endByte >= seg.startByte) seg.endByte - seg.startByte + 1 else finalSize
+                            repository.updateSegmentProgress(seg.id, targetSize, SegmentStatus.COMPLETED)
+                        }
+                        val exportedUri = storageExporter.exportCompletedFile(
+                            tempFile = tempFile,
+                            fileName = task.fileName,
+                            mimeType = task.mimeType
+                        )
+                        if (task.extractAudioAfterDownload && !task.mimeType.startsWith("audio/")) {
+                            runCatching { extractAndRegisterAudio(exportedUri, task.fileName) }
+                        }
+                        repository.markTaskCompleted(
+                            taskId = taskId,
+                            totalBytes = finalSize,
+                            outputUri = exportedUri.toString()
+                        )
+                        return
+                    } else {
+                        val bridgeErr = bridgeAttempt.exceptionOrNull()
+                        if (bridgeErr is CancellationException) throw bridgeErr
+                    }
+                }
+
+                if (refreshesRemaining > 0 && !task.sourcePageUrl.isNullOrBlank()) {
+                    val refreshed = refreshTaskStreamUrl(task, persistedHeaders)
+                    if (refreshed != null) {
+                        refreshesRemaining--
+                        continue
+                    }
+                }
+                throw expiredException
+            }
+
+            if (NativeTransferBridge.inspectFileMagic(tempFile) == MediaMagicType.HTML) {
+                tempFile.delete()
+                throw IOException("Server returned HTML page instead of media stream")
+            }
+
+            // Flush final segment state
+            val finalDownloaded = sumAtomic(segmentBytes)
+            val actualFinalSize = if (task.totalBytes > 0L) task.totalBytes else tempFile.length()
+            val resolvedBytes = actualFinalSize.coerceAtLeast(finalDownloaded).coerceAtLeast(tempFile.length())
+            if (isUndersizedMediaPayload(task, resolvedBytes)) {
+                tempFile.delete()
+                if (refreshesRemaining > 0 && !task.sourcePageUrl.isNullOrBlank()) {
+                    val refreshed = refreshTaskStreamUrl(task, persistedHeaders)
+                    if (refreshed != null) {
+                        refreshesRemaining--
+                        continue
+                    }
+                }
+                throw IOException("Downloaded media file too small ($resolvedBytes B) — stream host returned an error envelope")
+            }
+
+            currentSegments.forEachIndexed { idx, seg ->
+                repository.updateSegmentProgress(seg.id, segmentBytes.get(idx), SegmentStatus.COMPLETED)
+            }
+
+            val exportedUri = storageExporter.exportCompletedFile(
+                tempFile = tempFile,
+                fileName = task.fileName,
+                mimeType = task.mimeType
+            )
             if (task.extractAudioAfterDownload && !task.mimeType.startsWith("audio/")) {
                 runCatching {
-                    extractAndRegisterAudio(outcome.outputUri, task.fileName)
+                    extractAndRegisterAudio(exportedUri, task.fileName)
                 }
             }
             repository.markTaskCompleted(
                 taskId = taskId,
-                totalBytes = outcome.finalSizeBytes,
-                outputUri = outcome.outputUri.toString()
+                totalBytes = resolvedBytes,
+                outputUri = exportedUri.toString()
             )
             return
         }
+    }
 
-        // Re-probe if size wasn't resolved yet
-        if (task.totalBytes <= 0L) {
-            repository.updateTaskStatus(taskId, DownloadStatus.PROBING, null)
-            val headers = persistedHeaders
-            val probed = prober.probe(task.url, headers)
-            if (headers.isNotEmpty()) {
-                cachedHeaders[probed.finalUrl] = headers
-            }
-            if (probed.error != null) {
-                repository.updateTaskStatus(taskId, DownloadStatus.FAILED, probed.error)
-                return
-            }
-            val newSegCount = if (probed.supportsRange && probed.totalBytes >= MIN_SPLIT_BYTES) {
-                task.segmentCount
-            } else 1
-            val updated = task.copy(
-                url = probed.finalUrl,
-                totalBytes = probed.totalBytes,
-                supportsRange = probed.supportsRange,
-                segmentCount = newSegCount
-            )
-            repository.updateTask(updated)
-            if (taskWithSegments.segments.isEmpty()) {
-                repository.replaceSegments(taskId, buildSegments(taskId, probed.totalBytes, newSegCount))
-            }
-            taskWithSegments = repository.getTaskWithSegments(taskId) ?: return
-            task = taskWithSegments.task
-        }
-
-        val candidateTemp = File(task.localTempPath)
-        val tempFile = if (storageExporter.isConfinedPartialFile(candidateTemp)) {
-            candidateTemp
-        } else {
-            storageExporter.createPartialFile(task.fileName)
-        }.apply {
-            parentFile?.mkdirs()
-        }
-
-        if (task.totalBytes > 0L) {
-            RandomAccessFile(tempFile, "rw").use { raf ->
-                if (raf.length() != task.totalBytes) {
-                    raf.setLength(task.totalBytes)
-                }
-            }
-        }
-
-        val segments = taskWithSegments.segments.sortedBy { it.segmentIndex }
-        if (segments.isEmpty()) {
-            val fallbackSeg = buildSegments(taskId, task.totalBytes, 1)
-            repository.replaceSegments(taskId, fallbackSeg)
-            taskWithSegments = repository.getTaskWithSegments(taskId) ?: return
-        }
-
-        val currentSegments = taskWithSegments.segments.sortedBy { it.segmentIndex }
-        val segmentBytes = AtomicLongArray(currentSegments.size)
-        currentSegments.forEachIndexed { idx, seg ->
-            segmentBytes.set(idx, seg.downloadedBytes)
-        }
-
-        repository.updateTaskStatus(taskId, DownloadStatus.ACTIVE, null)
-        activeNames[taskId] = task.fileName
+    private suspend fun downloadDirectViaChromiumBridge(
+        task: DownloadTaskEntity,
+        tempFile: File,
+        headers: Map<String, String>
+    ): Long {
+        val bridge = chromiumStreamBridge ?: throw IOException("Chromium bridge unavailable")
+        repository.updateTaskStatus(task.id, DownloadStatus.ACTIVE, null)
+        updateEngineMode(task.id, "CHROMIUM BRIDGE")
+        activeNames[task.id] = task.fileName
         emitSummary()
+        if (tempFile.exists()) tempFile.delete()
 
-        // Progress reporter coroutine
-        coroutineScope {
-            val monitorJob = launch {
-                var lastBytes = sumAtomic(segmentBytes)
-                var lastTime = System.currentTimeMillis()
-                while (isActive) {
-                    delay(400L)
-                    val now = System.currentTimeMillis()
-                    val currentTotal = sumAtomic(segmentBytes)
-                    val dt = (now - lastTime).coerceAtLeast(1L)
-                    val speed = ((currentTotal - lastBytes).coerceAtLeast(0L) * 1000L) / dt
-                    lastBytes = currentTotal
-                    lastTime = now
+        var effectiveTotal = task.totalBytes.takeIf { it > 0L }
+            ?: ChromiumStreamBridge.extractClenFromUrl(task.url)
+        val updatedTotalOnce = java.util.concurrent.atomic.AtomicBoolean(task.totalBytes > 0L)
+        if (effectiveTotal > 0L && updatedTotalOnce.compareAndSet(false, true)) {
+            repository.updateTask(task.copy(totalBytes = effectiveTotal, errorMessage = null))
+        }
 
-                    repository.updateTaskProgress(taskId, currentTotal, speed)
-                    currentSegments.forEachIndexed { idx, seg ->
-                        val cur = segmentBytes.get(idx)
-                        val targetSize = if (seg.endByte >= seg.startByte) seg.endByte - seg.startByte + 1 else -1L
-                        val segStatus = when {
-                            targetSize > 0L && cur >= targetSize -> SegmentStatus.COMPLETED
-                            else -> SegmentStatus.ACTIVE
+        val startMs = System.currentTimeMillis()
+        val lastUiMs = java.util.concurrent.atomic.AtomicLong(0L)
+        return bridge.downloadUrlToFile(
+            url = task.url,
+            sourcePageUrl = task.sourcePageUrl,
+            destFile = tempFile,
+            headers = headers,
+            offsetStart = 0L,
+            expectedTotalBytes = effectiveTotal,
+            preferQueryRange = task.url.contains("googlevideo.com", ignoreCase = true),
+            requireMinMediaBytes = isMediaMime(task.mimeType)
+        ) { _, totalWritten, expectedTotal ->
+            if (expectedTotal > 0L && effectiveTotal <= 0L) {
+                effectiveTotal = expectedTotal
+                if (updatedTotalOnce.compareAndSet(false, true)) {
+                    scope.launch {
+                        repository.getTaskWithSegments(task.id)?.task?.let { cur ->
+                            if (cur.totalBytes <= 0L) {
+                                repository.updateTask(cur.copy(totalBytes = expectedTotal))
+                            }
                         }
-                        repository.updateSegmentProgress(seg.id, cur, segStatus)
-                    }
-
-                    activeSpeeds[taskId] = speed
-                    activeProgress[taskId] = if (task.totalBytes > 0L) {
-                        ((currentTotal * 100L) / task.totalBytes).toInt().coerceIn(0, 100)
-                    } else 0
-                    emitSummary()
-                }
-            }
-
-            try {
-                val workerResults = currentSegments.mapIndexed { idx, seg ->
-                    async(Dispatchers.IO) {
-                        downloadSegmentWithRetry(
-                            task = task,
-                            segment = seg,
-                            segmentIndex = idx,
-                            segmentBytes = segmentBytes,
-                            tempFile = tempFile,
-                            headers = persistedHeaders,
-                            maxRetries = prefs.autoRetryCount
-                        )
                     }
                 }
-                workerResults.awaitAll()
-            } finally {
-                monitorJob.cancel()
+            }
+            val now = System.currentTimeMillis()
+            val prev = lastUiMs.get()
+            if (now - prev >= 350L && lastUiMs.compareAndSet(prev, now)) {
+                val dtSec = ((now - startMs) / 1000L).coerceAtLeast(1L)
+                val speed = totalWritten / dtSec
+                val denom = expectedTotal.takeIf { it > 0L } ?: effectiveTotal
+                val pct = if (denom > 0L) ((totalWritten * 100L) / denom).toInt().coerceIn(0, 100) else 0
+                activeSpeeds[task.id] = speed
+                activeProgress[task.id] = pct
+                scope.launch { repository.updateTaskProgress(task.id, totalWritten, speed) }
+                emitSummary()
             }
         }
+    }
 
-        // Flush final segment state
-        val finalDownloaded = sumAtomic(segmentBytes)
-        val actualFinalSize = if (task.totalBytes > 0L) task.totalBytes else tempFile.length()
-        currentSegments.forEachIndexed { idx, seg ->
-            repository.updateSegmentProgress(seg.id, segmentBytes.get(idx), SegmentStatus.COMPLETED)
-        }
+    private fun isMediaMime(mimeType: String?): Boolean {
+        val m = mimeType?.lowercase().orEmpty()
+        return m.startsWith("video/") || m.startsWith("audio/") || m.contains("vnd.yt-ump")
+    }
 
-        val exportedUri = storageExporter.exportCompletedFile(
-            tempFile = tempFile,
-            fileName = task.fileName,
-            mimeType = task.mimeType
-        )
-        if (task.extractAudioAfterDownload && !task.mimeType.startsWith("audio/")) {
-            runCatching {
-                extractAndRegisterAudio(exportedUri, task.fileName)
-            }
+    private fun isUndersizedMediaPayload(task: DownloadTaskEntity, byteCount: Long): Boolean {
+        if (!isMediaMime(task.mimeType)) return false
+        return byteCount < DownloadProber.MIN_VALID_MEDIA_BYTES
+    }
+
+    private suspend fun refreshTaskStreamUrl(
+        task: DownloadTaskEntity,
+        currentHeaders: Map<String, String>
+    ): RefreshedStreamTarget? {
+        val refresher = streamRefresher ?: return null
+        repository.updateTaskStatus(task.id, DownloadStatus.PROBING, "Refreshing expired stream link...")
+        val refreshed = runCatching { refresher.invoke(task) }.getOrNull() ?: return null
+        if (refreshed.videoUrl.isBlank() || !UrlSecurityValidator.isSafeNetworkTarget(refreshed.videoUrl)) {
+            return null
         }
-        repository.markTaskCompleted(
-            taskId = taskId,
-            totalBytes = actualFinalSize.coerceAtLeast(finalDownloaded),
-            outputUri = exportedUri.toString()
+        val mergedHeaders = refreshed.headers.ifEmpty { currentHeaders }
+        if (mergedHeaders.isNotEmpty()) {
+            cachedHeaders[refreshed.videoUrl] = mergedHeaders
+        }
+        val updated = task.copy(
+            url = refreshed.videoUrl,
+            audioSourceUrl = refreshed.audioUrl ?: task.audioSourceUrl,
+            headersJson = encodeHeadersJson(mergedHeaders),
+            errorMessage = null,
+            updatedAt = System.currentTimeMillis()
         )
+        repository.updateTask(updated)
+        return refreshed
     }
 
     suspend fun extractAudioFromCompletedTask(taskId: Long): String {
@@ -606,6 +893,8 @@ class MultiSegmentDownloadEngine(
                 return
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (exp: HttpStreamExpiredException) {
+                throw exp
             } catch (e: Exception) {
                 lastError = e
                 attempt++
@@ -626,52 +915,95 @@ class MultiSegmentDownloadEngine(
         tempFile: File,
         headers: Map<String, String>
     ) = coroutineScope {
-        val alreadyWritten = segmentBytes.get(segmentIndex)
-        val startOffset = segment.startByte + alreadyWritten
+        val effectiveHeaders = if (headers.isNotEmpty()) headers else cachedHeaders[task.url].orEmpty()
         val hasBoundedEnd = segment.endByte >= segment.startByte
 
-        val effectiveHeaders = if (headers.isNotEmpty()) headers else cachedHeaders[task.url].orEmpty()
-        val reqBuilder = Request.Builder()
-            .url(task.url)
-            .header("User-Agent", effectiveHeaders["User-Agent"] ?: DownloadProber.DESKTOP_UA)
-            .header("Accept", "*/*")
-        effectiveHeaders.forEach { (k, v) ->
-            if (k.isNotBlank() && v.isNotBlank() && !k.equals("User-Agent", true)) reqBuilder.header(k, v)
-        }
-
-        if (task.supportsRange && hasBoundedEnd) {
-            reqBuilder.header("Range", "bytes=$startOffset-${segment.endByte}")
-        } else if (alreadyWritten > 0L && task.supportsRange) {
-            reqBuilder.header("Range", "bytes=$startOffset-")
-        }
-
-        okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-            if (!response.isSuccessful && response.code != 206) {
-                throw IOException("HTTP ${response.code} while reading segment $segmentIndex")
-            }
-            if (response.code != 206 && segmentIndex > 0) {
-                // Server ignored Range mid-download; let segment 0 write full response cleanly
+        while (true) {
+            if (!isActive) throw CancellationException()
+            val alreadyWritten = segmentBytes.get(segmentIndex)
+            val startOffset = segment.startByte + alreadyWritten
+            if (hasBoundedEnd && startOffset > segment.endByte) {
                 return@coroutineScope
             }
-            val body = response.body ?: throw IOException("Empty response body")
-            val writeOffset = if (response.code == 206) startOffset else {
-                // Server ignored Range and restarted from byte 0
-                segmentBytes.set(segmentIndex, 0L)
-                0L
+
+            val rangeHeader = when {
+                task.supportsRange && hasBoundedEnd -> "bytes=$startOffset-${segment.endByte}"
+                alreadyWritten > 0L && (task.supportsRange || segmentIndex == 0) -> "bytes=$startOffset-"
+                else -> null
             }
 
-            RandomAccessFile(tempFile, "rw").use { raf ->
-                raf.seek(writeOffset)
+            var needsNextChunk = false
+            DownloadProber.executeResilientCall(
+                url = task.url,
+                headers = effectiveHeaders,
+                rangeHeader = rangeHeader,
+                includeChunkedFallback = (rangeHeader == null && segmentIndex == 0),
+                primaryClient = okHttpClient
+            ).use { response ->
+                if (response.code == 416 && alreadyWritten > 0L) {
+                    return@coroutineScope
+                }
+                if (response.code in HlsAndSplitTransferExecutor.EXPIRED_HTTP_CODES) {
+                    throw HttpStreamExpiredException(
+                        response.code,
+                        "HTTP ${response.code} while reading segment $segmentIndex"
+                    )
+                }
+                if (!response.isSuccessful && response.code != 206) {
+                    throw IOException("HTTP ${response.code} while reading segment $segmentIndex")
+                }
+                val contentType = response.header("Content-Type").orEmpty().lowercase()
+                if (DownloadProber.isNonMediaContentType(contentType)) {
+                    throw IOException("Server returned non-media content ($contentType) instead of media file")
+                }
+                if (response.code != 206 && segmentIndex > 0) {
+                    // Server ignored Range mid-download; let segment 0 write full response cleanly
+                    return@coroutineScope
+                }
+                val body = response.body ?: throw IOException("Empty response body")
+                var writeOffset = if (response.code == 206) startOffset else {
+                    segmentBytes.set(segmentIndex, 0L)
+                    0L
+                }
+
                 body.byteStream().use { input ->
                     val buffer = ByteArray(32 * 1024)
                     var bytesRead: Int
+                    var checkedMagic = writeOffset > 0L
                     while (isActive) {
                         bytesRead = input.read(buffer)
                         if (bytesRead == -1) break
-                        raf.write(buffer, 0, bytesRead)
-                        segmentBytes.addAndGet(segmentIndex, bytesRead.toLong())
+                        if (!checkedMagic && bytesRead > 0) {
+                            checkedMagic = true
+                            if (NativeTransferBridge.inspectHeaderMagic(buffer, bytesRead) == MediaMagicType.HTML) {
+                                throw IOException("Server returned HTML page instead of media stream")
+                            }
+                        }
+                        val written = NativeTransferBridge.writeChunk(tempFile, writeOffset, buffer, bytesRead)
+                        if (written < 0L) throw IOException("Native C++ chunk write error ($written)")
+                        writeOffset += written
+                        segmentBytes.addAndGet(segmentIndex, written)
                     }
                 }
+
+                if (response.code == 206) {
+                    val contentRange = response.header("Content-Range")
+                    val rangeMatch = contentRange?.let {
+                        Regex("bytes\\s+\\d+-(\\d+)/(\\d+)", RegexOption.IGNORE_CASE).find(it)
+                    }
+                    val endInclusive = rangeMatch?.groupValues?.getOrNull(1)?.toLongOrNull()
+                    val totalSize = rangeMatch?.groupValues?.getOrNull(2)?.toLongOrNull()
+                    if (endInclusive != null && totalSize != null && (endInclusive + 1L) < totalSize) {
+                        val expectedTargetEnd = if (hasBoundedEnd) minOf(segment.endByte, totalSize - 1L) else totalSize - 1L
+                        if (endInclusive < expectedTargetEnd) {
+                            needsNextChunk = true
+                        }
+                    }
+                }
+            }
+
+            if (!needsNextChunk) {
+                return@coroutineScope
             }
         }
     }

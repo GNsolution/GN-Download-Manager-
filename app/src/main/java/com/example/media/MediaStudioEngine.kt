@@ -570,8 +570,9 @@ class AndroidMediaStudioEngine(
         onProgress: (Float) -> Unit
     ) {
         val videoExtractor = MediaExtractor()
-        val audioExtractor = MediaExtractor()
+        var audioExtractor = MediaExtractor()
         var muxer: MediaMuxer? = null
+        var transcodedAudioFile: File? = null
         try {
             videoExtractor.setDataSource(videoFile.absolutePath)
             audioExtractor.setDataSource(audioFile.absolutePath)
@@ -580,24 +581,43 @@ class AndroidMediaStudioEngine(
                 videoExtractor.getTrackFormat(idx).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
             } ?: throw IllegalStateException("Video stream contains no video track.")
 
-            val audioTrackIdx = (0 until audioExtractor.trackCount).firstOrNull { idx ->
+            var audioTrackIdx = (0 until audioExtractor.trackCount).firstOrNull { idx ->
                 audioExtractor.getTrackFormat(idx).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
             } ?: throw IllegalStateException("Audio stream contains no audio track.")
 
             val videoFmt = videoExtractor.getTrackFormat(videoTrackIdx)
-            val audioFmt = audioExtractor.getTrackFormat(audioTrackIdx)
+            var audioFmt = audioExtractor.getTrackFormat(audioTrackIdx)
             videoExtractor.selectTrack(videoTrackIdx)
             audioExtractor.selectTrack(audioTrackIdx)
+
+            val videoMime = videoFmt.getString(MediaFormat.KEY_MIME).orEmpty()
+            var audioMime = audioFmt.getString(MediaFormat.KEY_MIME).orEmpty()
+            val isVpVideo = videoMime.contains("vp8", true) || videoMime.contains("vp9", true)
+            val isWebmAudio = audioMime.contains("vorbis", true) || audioMime.contains("opus", true)
+            val useWebm = isVpVideo && isWebmAudio
+
+            if (!useWebm && !audioMime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, true) && !audioMime.contains("mp4a", true)) {
+                val aacTmp = File(storageExporter.mediaStudioDir(), "tmp_aac_mux_${System.currentTimeMillis()}.m4a")
+                transcodedAudioFile = aacTmp
+                val durUs = audioFmt.longOrZero(MediaFormat.KEY_DURATION)
+                transcodeAudioToAac(audioExtractor, audioFmt, aacTmp, durUs) { p ->
+                    onProgress((p * 0.35f).coerceIn(0f, 0.35f))
+                }
+                runCatching { audioExtractor.release() }
+                audioExtractor = MediaExtractor().apply { setDataSource(aacTmp.absolutePath) }
+                audioTrackIdx = (0 until audioExtractor.trackCount).firstOrNull { idx ->
+                    audioExtractor.getTrackFormat(idx).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+                } ?: throw IllegalStateException("Transcoded audio stream contains no audio track.")
+                audioFmt = audioExtractor.getTrackFormat(audioTrackIdx)
+                audioMime = audioFmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                audioExtractor.selectTrack(audioTrackIdx)
+            }
 
             val maxDurationUs = maxOf(
                 videoFmt.longOrZero(MediaFormat.KEY_DURATION),
                 audioFmt.longOrZero(MediaFormat.KEY_DURATION),
                 1L
             )
-            val videoMime = videoFmt.getString(MediaFormat.KEY_MIME).orEmpty()
-            val audioMime = audioFmt.getString(MediaFormat.KEY_MIME).orEmpty()
-            val useWebm = (videoMime.contains("vp8", true) || videoMime.contains("vp9", true)) &&
-                (audioMime.contains("vorbis", true) || audioMime.contains("opus", true))
             val muxFormat = if (useWebm) {
                 MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
             } else {
@@ -665,6 +685,7 @@ class AndroidMediaStudioEngine(
             runCatching { muxer?.release() }
             runCatching { videoExtractor.release() }
             runCatching { audioExtractor.release() }
+            transcodedAudioFile?.takeIf { it.exists() }?.delete()
         }
     }
 

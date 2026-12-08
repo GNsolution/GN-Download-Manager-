@@ -10,13 +10,18 @@ import com.example.data.feed.ResolvedLinkResult
 import com.example.download.ActiveTransferSummary
 import com.example.download.UrlProbeResult
 import com.example.media.ResolvedMediaVariant
+import com.example.util.AppErrorHandler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class QueueFilter {
     ALL, ACTIVE, PAUSED, COMPLETED, FAILED
@@ -36,7 +41,9 @@ data class QueueUiState(
     val summary: ActiveTransferSummary = ActiveTransferSummary(),
     val availableStorageBytes: Long = 0L,
     val defaultSegments: Int = 4,
-    val recoverableCount: Int = 0
+    val recoverableCount: Int = 0,
+    val failedCount: Int = 0,
+    val engineModes: Map<Long, String> = emptyMap()
 )
 
 class QueueViewModel(application: Application) : AndroidViewModel(application) {
@@ -58,8 +65,9 @@ class QueueViewModel(application: Application) : AndroidViewModel(application) {
         repository.allTasks,
         _selectedFilter,
         engine.summary,
-        prefsRepo.preferences
-    ) { allTasks, filter, summary, prefs ->
+        prefsRepo.preferences,
+        engine.engineModes
+    ) { allTasks, filter, summary, prefs, engineModes ->
         val filtered = when (filter) {
             QueueFilter.ALL -> allTasks
             QueueFilter.ACTIVE -> allTasks.filter {
@@ -72,19 +80,26 @@ class QueueViewModel(application: Application) : AndroidViewModel(application) {
             QueueFilter.FAILED -> allTasks.filter { it.task.status == DownloadStatus.FAILED }
         }
         val recoverable = allTasks.count { it.task.status == DownloadStatus.RECOVERABLE }
+        val failed = allTasks.count { it.task.status == DownloadStatus.FAILED }
+        val availableBytes = withContext(Dispatchers.IO) {
+            storageExporter.availableStorageBytes()
+        }
         QueueUiState(
             tasks = filtered,
             selectedFilter = filter,
             summary = summary,
-            availableStorageBytes = storageExporter.availableStorageBytes(),
+            availableStorageBytes = availableBytes,
             defaultSegments = prefs.defaultSegmentCount,
-            recoverableCount = recoverable
+            recoverableCount = recoverable,
+            failedCount = failed,
+            engineModes = engineModes
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = QueueUiState(availableStorageBytes = storageExporter.availableStorageBytes())
-    )
+    }.flowOn(Dispatchers.IO)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = QueueUiState()
+        )
 
     fun setFilter(filter: QueueFilter) {
         _selectedFilter.value = filter
@@ -119,10 +134,17 @@ class QueueViewModel(application: Application) : AndroidViewModel(application) {
             }
             val res = engine.probeUrl(trimmed)
             _probeState.value = when {
-                res.error != null -> UrlProbeUiState.Error(
-                    message = resolved?.noticeMessage ?: res.error,
-                    failedUrl = trimmed
-                )
+                res.error != null -> {
+                    val classified = AppErrorHandler.record(
+                        source = "URL Probe",
+                        rawMessage = res.error,
+                        httpCode = res.statusCode.takeIf { it > 0 }
+                    )
+                    UrlProbeUiState.Error(
+                        message = resolved?.noticeMessage ?: classified.toCompactMessage(),
+                        failedUrl = trimmed
+                    )
+                }
                 res.mimeType.contains("html", ignoreCase = true) -> UrlProbeUiState.Error(
                     message = resolved?.noticeMessage
                         ?: "This link opens a web page instead of a direct media file. Capture it in IDM Browser Mode while playing.",
@@ -155,7 +177,8 @@ class QueueViewModel(application: Application) : AndroidViewModel(application) {
         customFileName: String?,
         segmentCount: Int,
         preProbed: UrlProbeResult?,
-        requestHeaders: Map<String, String> = emptyMap()
+        requestHeaders: Map<String, String> = emptyMap(),
+        sourcePageUrl: String? = null
     ) {
         viewModelScope.launch {
             engine.enqueueDownload(
@@ -163,7 +186,8 @@ class QueueViewModel(application: Application) : AndroidViewModel(application) {
                 customFileName = customFileName,
                 requestedSegments = segmentCount,
                 preProbed = preProbed,
-                requestHeaders = requestHeaders
+                requestHeaders = requestHeaders,
+                sourcePageUrl = sourcePageUrl
             )
             _probeState.value = UrlProbeUiState.Idle
         }
@@ -178,9 +202,19 @@ class QueueViewModel(application: Application) : AndroidViewModel(application) {
     fun pauseAll() = engine.pauseAll()
 
     fun resumeAllRecoverable() {
-        uiState.value.tasks
-            .filter { it.task.status == DownloadStatus.RECOVERABLE || it.task.status == DownloadStatus.PAUSED }
-            .forEach { engine.retryOrResumeTask(it.task.id) }
+        viewModelScope.launch {
+            repository.allTasks.first()
+                .filter { it.task.status == DownloadStatus.RECOVERABLE || it.task.status == DownloadStatus.PAUSED }
+                .forEach { engine.retryOrResumeTask(it.task.id) }
+        }
+    }
+
+    fun retryAllFailed() {
+        viewModelScope.launch {
+            repository.allTasks.first()
+                .filter { it.task.status == DownloadStatus.FAILED }
+                .forEach { engine.retryOrResumeTask(it.task.id) }
+        }
     }
 
     fun extractAudioFromTask(

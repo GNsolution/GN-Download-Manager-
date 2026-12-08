@@ -51,27 +51,40 @@ object VideoFrameThumbCache {
         if (!UrlSecurityValidator.isSafeNetworkTarget(videoUrl)) return null
 
         return withContext(Dispatchers.IO) {
-            runCatching {
-                val retriever = MediaMetadataRetriever()
-                try {
-                    val mergedHeaders = buildMap {
-                        put("User-Agent", DownloadProber.DESKTOP_UA)
-                        headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) put(k, v) }
-                    }
-                    retriever.setDataSource(videoUrl, mergedHeaders)
-                    val frame: Bitmap? = retriever.getFrameAtTime(
-                        2_000_000L,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                    ) ?: retriever.frameAtTime
-                    frame?.let { bmp ->
-                        scaleBitmap(bmp, 640).asImageBitmap().also { img ->
-                            cache.put(videoUrl, img)
+            kotlinx.coroutines.withTimeoutOrNull(4_500L) {
+                runCatching {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        val lowerUrl = videoUrl.lowercase()
+                        val mergedHeaders = buildMap {
+                            put(
+                                "User-Agent",
+                                if (lowerUrl.contains("wikimedia.org")) {
+                                    "GNDownloadManager/1.0 (https://commons.wikimedia.org; Android Media3)"
+                                } else {
+                                    DownloadProber.CHROME_DESKTOP_UA
+                                }
+                            )
+                            if (lowerUrl.contains("archive.org")) {
+                                put("Referer", "https://archive.org/")
+                            }
+                            headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) put(k, v) }
                         }
+                        retriever.setDataSource(videoUrl, mergedHeaders)
+                        val frame: Bitmap? = retriever.getFrameAtTime(
+                            2_000_000L,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                        ) ?: retriever.frameAtTime
+                        frame?.let { bmp ->
+                            scaleBitmap(bmp, 640).asImageBitmap().also { img ->
+                                cache.put(videoUrl, img)
+                            }
+                        }
+                    } finally {
+                        runCatching { retriever.release() }
                     }
-                } finally {
-                    runCatching { retriever.release() }
-                }
-            }.getOrNull()
+                }.getOrNull()
+            }
         }
     }
 

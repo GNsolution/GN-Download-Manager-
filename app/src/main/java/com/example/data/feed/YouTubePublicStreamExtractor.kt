@@ -15,6 +15,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
+import java.util.concurrent.TimeUnit
 
 data class YouTubePublicStreamResult(
     val videoId: String,
@@ -45,9 +46,17 @@ data class ParsedYouTubePlayerPayload(
     val author: String,
     val thumbnailUrl: String?,
     val hlsManifestUrl: String?,
+    val dashManifestUrl: String? = null,
     val formats: List<ParsedYouTubeFormat>,
     val playabilityStatus: String,
     val playabilityReason: String?
+)
+
+data class YouTubeClientConfig(
+    val apiKey: String? = null,
+    val visitorData: String? = null,
+    val sts: Int? = null,
+    val fetchedAtMs: Long = System.currentTimeMillis()
 )
 
 /**
@@ -58,40 +67,84 @@ class YouTubePublicStreamExtractor(
     private val client: OkHttpClient = DownloadProber.defaultOkHttpClient(),
     private val prober: DownloadProber = DownloadProber(client)
 ) {
+    private val metadataClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var cachedConfig: YouTubeClientConfig? = null
 
     suspend fun extractPublicStreams(videoUrlOrId: String): YouTubePublicStreamResult? {
         val videoId = extractYouTubeVideoId(videoUrlOrId) ?: return null
+        val pageUrl = "https://www.youtube.com/watch?v=$videoId"
+        val cfg = getOrFetchClientConfig(videoId)
 
         val strategies = listOf(
             ClientProfile(
-                name = "ANDROID",
-                clientName = "ANDROID",
-                clientVersion = "19.29.37",
-                clientIdHeader = "3",
-                userAgent = ANDROID_YT_UA,
-                extraClientFields = mapOf("androidSdkVersion" to 30)
-            ),
-            ClientProfile(
                 name = "ANDROID_VR",
                 clientName = "ANDROID_VR",
-                clientVersion = "1.56.21",
+                clientVersion = "1.62.27",
                 clientIdHeader = "28",
                 userAgent = ANDROID_VR_YT_UA,
+                sendBrowserOriginHeaders = false,
                 extraClientFields = mapOf(
                     "deviceMake" to "Oculus",
                     "deviceModel" to "Quest 3",
                     "osName" to "Android",
-                    "osVersion" to "12L",
-                    "androidSdkVersion" to 32
+                    "osVersion" to "14",
+                    "androidSdkVersion" to 34
                 )
             ),
             ClientProfile(
                 name = "IOS",
                 clientName = "IOS",
-                clientVersion = "19.29.1",
+                clientVersion = "20.10.4",
                 clientIdHeader = "5",
                 userAgent = IOS_YT_UA,
-                extraClientFields = mapOf("deviceMake" to "Apple", "deviceModel" to "iPhone16,2")
+                sendBrowserOriginHeaders = false,
+                extraClientFields = mapOf(
+                    "deviceMake" to "Apple",
+                    "deviceModel" to "iPhone16,2",
+                    "osName" to "iOS",
+                    "osVersion" to "18.3.2.22D82"
+                )
+            ),
+            ClientProfile(
+                name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                clientVersion = "2.0",
+                clientIdHeader = "85",
+                userAgent = TV_EMBED_UA,
+                sendBrowserOriginHeaders = true,
+                thirdPartyEmbedUrl = "https://www.youtube.com/embed/$videoId"
+            ),
+            ClientProfile(
+                name = "WEB_EMBEDDED_PLAYER",
+                clientName = "WEB_EMBEDDED_PLAYER",
+                clientVersion = "1.20250305.01.00",
+                clientIdHeader = "56",
+                userAgent = DownloadProber.CHROME_DESKTOP_UA,
+                sendBrowserOriginHeaders = true,
+                thirdPartyEmbedUrl = "https://www.youtube.com/"
+            ),
+            ClientProfile(
+                name = "ANDROID",
+                clientName = "ANDROID",
+                clientVersion = "20.10.38",
+                clientIdHeader = "3",
+                userAgent = ANDROID_YT_UA,
+                sendBrowserOriginHeaders = false,
+                extraClientFields = mapOf("androidSdkVersion" to 34)
+            ),
+            ClientProfile(
+                name = "MWEB",
+                clientName = "MWEB",
+                clientVersion = "2.20250305.01.00",
+                clientIdHeader = "2",
+                userAgent = com.example.browser.SnifferUrlMatcher.SAFARI_IOS_UA,
+                sendBrowserOriginHeaders = true
             )
         )
 
@@ -101,7 +154,7 @@ class YouTubePublicStreamExtractor(
         var lastReason: String? = null
 
         for (profile in strategies) {
-            val payload = fetchViaPlayerApi(videoId, profile) ?: continue
+            val payload = fetchViaPlayerApi(videoId, profile, cfg) ?: continue
             if (bestMetaTitle.isBlank() && payload.title.isNotBlank()) {
                 bestMetaTitle = payload.title
             }
@@ -116,12 +169,18 @@ class YouTubePublicStreamExtractor(
                 continue
             }
 
-            val headers = mapOf(
-                "User-Agent" to profile.userAgent,
-                "Origin" to "https://www.youtube.com",
-                "Referer" to "https://www.youtube.com/watch?v=$videoId"
-            )
-            val verifiedVariants = verifyAndBuildVariants(videoId, payload, headers)
+            // Native mobile/VR clients must NOT attach browser Origin/Referer on googlevideo.com CDN requests
+            val headers = if (profile.sendBrowserOriginHeaders) {
+                mapOf(
+                    "User-Agent" to profile.userAgent,
+                    "Origin" to "https://www.youtube.com",
+                    "Referer" to "https://www.youtube.com/watch?v=$videoId"
+                )
+            } else {
+                mapOf("User-Agent" to profile.userAgent)
+            }
+
+            val verifiedVariants = verifyAndBuildVariants(videoId, pageUrl, payload, headers)
             if (verifiedVariants.isNotEmpty()) {
                 return YouTubePublicStreamResult(
                     videoId = videoId,
@@ -133,7 +192,34 @@ class YouTubePublicStreamExtractor(
             }
         }
 
-        // Fallback strategy: parse embedded public ytInitialPlayerResponse from watch HTML for plain URLs only
+        // Fallback strategy 1: Mobile Safari iOS HTML often returns direct non-DRM hlsManifestUrl
+        val safariPayload = fetchViaMobileSafariHtml(videoId)
+        if (safariPayload != null) {
+            if (bestMetaTitle.isBlank()) bestMetaTitle = safariPayload.title
+            if (bestMetaAuthor.isBlank()) bestMetaAuthor = safariPayload.author
+            if (bestMetaThumb == null) bestMetaThumb = safariPayload.thumbnailUrl
+            if (safariPayload.playabilityStatus == "OK" || !safariPayload.hlsManifestUrl.isNullOrBlank()) {
+                val headers = mapOf(
+                    "User-Agent" to com.example.browser.SnifferUrlMatcher.SAFARI_IOS_UA,
+                    "Origin" to "https://m.youtube.com",
+                    "Referer" to "https://m.youtube.com/watch?v=$videoId"
+                )
+                val verified = verifyAndBuildVariants(videoId, pageUrl, safariPayload, headers)
+                if (verified.isNotEmpty()) {
+                    return YouTubePublicStreamResult(
+                        videoId = videoId,
+                        title = safariPayload.title.ifBlank { bestMetaTitle.ifBlank { "YouTube Video" } },
+                        author = safariPayload.author.ifBlank { bestMetaAuthor },
+                        thumbnailUrl = safariPayload.thumbnailUrl ?: bestMetaThumb,
+                        variants = verified
+                    )
+                }
+            } else if (lastReason.isNullOrBlank()) {
+                lastReason = safariPayload.playabilityReason
+            }
+        }
+
+        // Fallback strategy 2: parse embedded public ytInitialPlayerResponse from watch HTML for plain URLs only
         val htmlPayload = fetchViaWatchHtml(videoId)
         if (htmlPayload != null) {
             if (bestMetaTitle.isBlank()) bestMetaTitle = htmlPayload.title
@@ -142,9 +228,10 @@ class YouTubePublicStreamExtractor(
             if (htmlPayload.playabilityStatus == "OK") {
                 val headers = mapOf(
                     "User-Agent" to DownloadProber.CHROME_DESKTOP_UA,
+                    "Origin" to "https://www.youtube.com",
                     "Referer" to "https://www.youtube.com/watch?v=$videoId"
                 )
-                val verified = verifyAndBuildVariants(videoId, htmlPayload, headers)
+                val verified = verifyAndBuildVariants(videoId, pageUrl, htmlPayload, headers)
                 if (verified.isNotEmpty()) {
                     return YouTubePublicStreamResult(
                         videoId = videoId,
@@ -169,8 +256,28 @@ class YouTubePublicStreamExtractor(
         )
     }
 
+    private fun getOrFetchClientConfig(videoId: String): YouTubeClientConfig? {
+        val current = cachedConfig
+        if (current != null && (System.currentTimeMillis() - current.fetchedAtMs) < CONFIG_TTL_MS) {
+            return current
+        }
+        val html = fetchText(
+            "https://www.youtube.com/embed/$videoId?hl=en",
+            mapOf(
+                "User-Agent" to DownloadProber.CHROME_DESKTOP_UA,
+                "Accept-Language" to "en-US,en;q=0.9"
+            )
+        ) ?: return current
+        val parsed = parseClientConfigFromHtml(html)
+        if (parsed != null) {
+            cachedConfig = parsed
+        }
+        return parsed ?: current
+    }
+
     private suspend fun verifyAndBuildVariants(
         videoId: String,
+        pageUrl: String,
         payload: ParsedYouTubePlayerPayload,
         headers: Map<String, String>
     ): List<ResolvedMediaVariant> = coroutineScope {
@@ -182,6 +289,18 @@ class YouTubePublicStreamExtractor(
                 val hlsBody = fetchText(hlsUrl, headers)
                 if (!hlsBody.isNullOrBlank() && ManifestParser.isHlsMasterPlaylist(hlsBody)) {
                     ManifestParser.parseHlsMasterPlaylist(hlsUrl, hlsBody, headers)
+                        .map { it.copy(sourcePageUrl = pageUrl) }
+                } else emptyList()
+            } else emptyList()
+        }
+
+        val dashDeferred = async {
+            val dashUrl = payload.dashManifestUrl
+            if (!dashUrl.isNullOrBlank() && UrlSecurityValidator.isSafeNetworkTarget(dashUrl)) {
+                val dashXml = fetchText(dashUrl, headers)
+                if (!dashXml.isNullOrBlank()) {
+                    ManifestParser.parseDashManifest(dashUrl, dashXml, headers)
+                        .map { it.copy(sourcePageUrl = pageUrl) }
                 } else emptyList()
             } else emptyList()
         }
@@ -212,7 +331,8 @@ class YouTubePublicStreamExtractor(
                     bandwidthBps = prog.bitrateBps,
                     sizeBytes = probe.totalBytes.takeIf { it > 0L } ?: prog.contentLength,
                     isAudioOnly = false,
-                    headers = headers
+                    headers = headers,
+                    sourcePageUrl = pageUrl
                 )
             }
         }
@@ -240,6 +360,7 @@ class YouTubePublicStreamExtractor(
         }
 
         variants += hlsDeferred.await()
+        variants += dashDeferred.await()
         variants += progressiveDeferred.awaitAll().filterNotNull()
         val verifiedAudios = audioDeferred.awaitAll().filterNotNull()
 
@@ -256,7 +377,7 @@ class YouTubePublicStreamExtractor(
         )
 
         if (pairedVideos.isNotEmpty()) {
-            val muxedDeferred = pairedVideos.take(4).map { (vid, audPair) ->
+            val muxedDeferred = pairedVideos.take(5).map { (vid, audPair) ->
                 async {
                     val (audFmt, audBytes) = audPair
                     val vProbe = probeDirectCandidate(vid.url, headers) ?: return@async null
@@ -277,7 +398,8 @@ class YouTubePublicStreamExtractor(
                         bandwidthBps = vid.bitrateBps + audFmt.bitrateBps,
                         sizeBytes = combinedBytes,
                         isAudioOnly = false,
-                        headers = headers
+                        headers = headers,
+                        sourcePageUrl = pageUrl
                     )
                 }
             }
@@ -300,7 +422,8 @@ class YouTubePublicStreamExtractor(
                 bandwidthBps = audFmt.bitrateBps,
                 sizeBytes = audBytes,
                 isAudioOnly = true,
-                headers = headers
+                headers = headers,
+                sourcePageUrl = pageUrl
             )
         }
 
@@ -325,9 +448,11 @@ class YouTubePublicStreamExtractor(
 
     private fun fetchViaPlayerApi(
         videoId: String,
-        profile: ClientProfile
+        profile: ClientProfile,
+        cfg: YouTubeClientConfig?
     ): ParsedYouTubePlayerPayload? {
-        val endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        val keyParam = cfg?.apiKey?.takeIf { it.isNotBlank() }?.let { "&key=$it" }.orEmpty()
+        val endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false$keyParam"
         if (!UrlSecurityValidator.isSafeNetworkTarget(endpoint)) return null
 
         val clientJson = JSONObject().apply {
@@ -335,16 +460,32 @@ class YouTubePublicStreamExtractor(
             put("clientVersion", profile.clientVersion)
             put("hl", "en")
             put("gl", "US")
+            cfg?.visitorData?.takeIf { it.isNotBlank() }?.let { put("visitorData", it) }
             profile.extraClientFields.forEach { (k, v) -> put(k, v) }
+        }
+        val contextJson = JSONObject().apply {
+            put("client", clientJson)
+            profile.thirdPartyEmbedUrl?.let { embedUrl ->
+                put("thirdParty", JSONObject().put("embedUrl", embedUrl))
+            }
         }
         val payloadJson = JSONObject().apply {
             put("videoId", videoId)
-            put("context", JSONObject().put("client", clientJson))
+            put("context", contextJson)
+            if (cfg?.sts != null) {
+                put(
+                    "playbackContext",
+                    JSONObject().put(
+                        "contentPlaybackContext",
+                        JSONObject().put("signatureTimestamp", cfg.sts)
+                    )
+                )
+            }
             put("contentCheckOk", true)
             put("racyCheckOk", true)
         }.toString()
 
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(endpoint)
             .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .header("User-Agent", profile.userAgent)
@@ -352,16 +493,54 @@ class YouTubePublicStreamExtractor(
             .header("X-YouTube-Client-Name", profile.clientIdHeader)
             .header("X-YouTube-Client-Version", profile.clientVersion)
             .header("Origin", "https://www.youtube.com")
-            .header("Referer", "https://www.youtube.com/watch?v=$videoId")
-            .build()
+            .header("Referer", profile.thirdPartyEmbedUrl ?: "https://www.youtube.com/watch?v=$videoId")
+
+        cfg?.visitorData?.takeIf { it.isNotBlank() }?.let {
+            reqBuilder.header("X-Goog-Visitor-Id", it)
+        }
 
         val body = runCatching {
-            client.newCall(req).execute().use { resp ->
+            metadataClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.string() else null
             }
         }.getOrNull() ?: return null
 
         return parsePlayerResponseJson(body)
+    }
+
+    private fun fetchViaMobileSafariHtml(videoId: String): ParsedYouTubePlayerPayload? {
+        val mobileUrl = "https://m.youtube.com/watch?v=$videoId&app=m&has_verified=1&hl=en"
+        val html = fetchText(
+            mobileUrl,
+            mapOf(
+                "User-Agent" to com.example.browser.SnifferUrlMatcher.SAFARI_IOS_UA,
+                "Accept-Language" to "en-US,en;q=0.9"
+            )
+        ) ?: return null
+        parseClientConfigFromHtml(html)?.let { cachedConfig = it }
+        val extractedJson = extractBalancedJsonAfterMarker(html, "ytInitialPlayerResponse")
+        if (extractedJson != null) {
+            parsePlayerResponseJson(extractedJson)?.let { return it }
+        }
+        val normalized = html
+            .replace("\\/", "/")
+            .replace("\\u0026", "&", ignoreCase = true)
+            .replace("\\u002F", "/", ignoreCase = true)
+            .replace("&amp;", "&")
+        val hlsDirect = Regex("https://manifest\\.googlevideo\\.com/api/manifest/hls_variant/[^\"'\\s<>\\\\]+")
+            .find(normalized)?.value
+            ?.takeIf { UrlSecurityValidator.isSafeExternalHttpUrlSyntaxOnly(it) }
+            ?: return null
+        return ParsedYouTubePlayerPayload(
+            title = "",
+            author = "",
+            thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+            hlsManifestUrl = hlsDirect,
+            dashManifestUrl = null,
+            formats = emptyList(),
+            playabilityStatus = "OK",
+            playabilityReason = null
+        )
     }
 
     private fun fetchViaWatchHtml(videoId: String): ParsedYouTubePlayerPayload? {
@@ -373,6 +552,7 @@ class YouTubePublicStreamExtractor(
                 "Accept-Language" to "en-US,en;q=0.9"
             )
         ) ?: return null
+        parseClientConfigFromHtml(html)?.let { cachedConfig = it }
         val extractedJson = extractBalancedJsonAfterMarker(html, "ytInitialPlayerResponse") ?: return null
         return parsePlayerResponseJson(extractedJson)
     }
@@ -382,7 +562,7 @@ class YouTubePublicStreamExtractor(
         return runCatching {
             val b = Request.Builder().url(url).header("Accept", "*/*")
             headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) b.header(k, v) }
-            client.newCall(b.build()).execute().use { resp ->
+            metadataClient.newCall(b.build()).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.string() else null
             }
         }.getOrNull()
@@ -394,16 +574,37 @@ class YouTubePublicStreamExtractor(
         val clientVersion: String,
         val clientIdHeader: String,
         val userAgent: String,
+        val sendBrowserOriginHeaders: Boolean,
+        val thirdPartyEmbedUrl: String? = null,
         val extraClientFields: Map<String, Any> = emptyMap()
     )
 
     companion object {
+        private const val CONFIG_TTL_MS = 20L * 60L * 1000L
+
         private const val ANDROID_YT_UA =
-            "com.google.android.youtube/19.29.37 (Linux; U; Android 11; en_US) gzip"
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip"
         private const val ANDROID_VR_YT_UA =
-            "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 14; eureka-user Build/UP1A.231005.007) gzip"
         private const val IOS_YT_UA =
-            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        private const val TV_EMBED_UA =
+            "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+
+        fun parseClientConfigFromHtml(html: String): YouTubeClientConfig? {
+            val apiKey = Regex("\"INNERTUBE_API_KEY\"\\s*:\\s*\"([A-Za-z0-9_-]{20,})\"")
+                .find(html)?.groupValues?.getOrNull(1)
+            val visitorData = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([A-Za-z0-9_%-]{10,})\"")
+                .find(html)?.groupValues?.getOrNull(1)
+            val sts = Regex("\"STS\"\\s*:\\s*(\\d+)")
+                .find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (apiKey == null && visitorData == null && sts == null) return null
+            return YouTubeClientConfig(
+                apiKey = apiKey,
+                visitorData = visitorData,
+                sts = sts
+            )
+        }
 
         fun buildCompatibleAdaptivePairs(
             formats: List<ParsedYouTubeFormat>,
@@ -520,6 +721,8 @@ class YouTubePublicStreamExtractor(
                 val streaming = root.optJSONObject("streamingData")
                 val hlsUrl = streaming?.optString("hlsManifestUrl")?.trim()
                     ?.takeIf { it.isNotBlank() && UrlSecurityValidator.isSafeExternalHttpUrlSyntaxOnly(it) }
+                val dashUrl = streaming?.optString("dashManifestUrl")?.trim()
+                    ?.takeIf { it.isNotBlank() && UrlSecurityValidator.isSafeExternalHttpUrlSyntaxOnly(it) }
 
                 val formats = mutableListOf<ParsedYouTubeFormat>()
                 parseFormatsArray(streaming?.optJSONArray("formats"), isProgressive = true, out = formats)
@@ -530,6 +733,7 @@ class YouTubePublicStreamExtractor(
                     author = author,
                     thumbnailUrl = thumbUrl,
                     hlsManifestUrl = hlsUrl,
+                    dashManifestUrl = dashUrl,
                     formats = formats,
                     playabilityStatus = status,
                     playabilityReason = reason

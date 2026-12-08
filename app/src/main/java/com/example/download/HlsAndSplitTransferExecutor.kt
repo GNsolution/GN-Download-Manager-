@@ -6,17 +6,22 @@ import com.example.data.repo.DownloadRepository
 import com.example.media.AndroidMediaStudioEngine
 import com.example.media.HlsMediaPlaylist
 import com.example.media.ManifestParser
+import com.example.nativeengine.MediaMagicType
+import com.example.nativeengine.NativeTransferBridge
 import com.example.security.UrlSecurityValidator
+import com.example.util.AppErrorHandler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
-import okhttp3.Request
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -25,31 +30,90 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-import kotlinx.coroutines.currentCoroutineContext
-
 data class TransferOutcome(
     val outputUri: android.net.Uri,
     val finalSizeBytes: Long
 )
 
+data class RefreshedStreamTarget(
+    val videoUrl: String,
+    val audioUrl: String? = null,
+    val headers: Map<String, String> = emptyMap()
+)
+
+class HttpStreamExpiredException(
+    val statusCode: Int,
+    message: String
+) : IOException(message)
+
 class HlsAndSplitTransferExecutor(
     private val okHttpClient: OkHttpClient,
     private val repository: DownloadRepository,
     private val storageExporter: StorageExporter,
-    private val mediaStudioEngine: AndroidMediaStudioEngine
+    private val mediaStudioEngine: AndroidMediaStudioEngine,
+    private val streamRefresher: (suspend (DownloadTaskEntity) -> RefreshedStreamTarget?)? = null,
+    private val chromiumStreamBridge: ChromiumStreamBridge? = null,
+    private val onEngineModeChanged: (taskId: Long, modeLabel: String) -> Unit = { _, _ -> }
 ) {
 
     suspend fun executeHlsMerge(
         task: DownloadTaskEntity,
         headers: Map<String, String>,
         onProgressUpdate: (downloadedBytes: Long, speedBps: Long, percent: Int) -> Unit
+    ): TransferOutcome {
+        var currentTask = task
+        var currentHeaders = headers
+        var refreshes = 0
+        while (true) {
+            try {
+                return executeHlsMergeAttempt(currentTask, currentHeaders, onProgressUpdate)
+            } catch (exp: HttpStreamExpiredException) {
+                val refresher = streamRefresher
+                if (refreshes < 2 && refresher != null && !currentTask.sourcePageUrl.isNullOrBlank()) {
+                    refreshes++
+                    repository.updateTaskStatus(
+                        currentTask.id,
+                        DownloadStatus.PROBING,
+                        "Refreshing expired stream link..."
+                    )
+                    val refreshed = runCatching { refresher.invoke(currentTask) }.getOrNull()
+                    if (refreshed != null && refreshed.videoUrl.isNotBlank()) {
+                        runCatching {
+                            storageExporter.resolveConfinedFile(storageExporter.partialDir(), "hls_work_${currentTask.id}")
+                                .deleteRecursively()
+                        }
+                        val mergedHeaders = refreshed.headers.ifEmpty { currentHeaders }
+                        currentTask = currentTask.copy(
+                            url = refreshed.videoUrl,
+                            audioSourceUrl = refreshed.audioUrl ?: currentTask.audioSourceUrl,
+                            headersJson = if (mergedHeaders.isEmpty()) null else JSONObject(mergedHeaders).toString(),
+                            errorMessage = null,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        currentHeaders = mergedHeaders
+                        repository.updateTask(currentTask)
+                        repository.updateTaskStatus(currentTask.id, DownloadStatus.ACTIVE, null)
+                        continue
+                    }
+                }
+                AppErrorHandler.record("HLS Transfer", exp)
+                throw exp
+            }
+        }
+    }
+
+    private suspend fun executeHlsMergeAttempt(
+        task: DownloadTaskEntity,
+        headers: Map<String, String>,
+        onProgressUpdate: (downloadedBytes: Long, speedBps: Long, percent: Int) -> Unit
     ): TransferOutcome = coroutineScope {
         val workDir = storageExporter.resolveConfinedFile(storageExporter.partialDir(), "hls_work_${task.id}").apply { mkdirs() }
         val isAudioOnly = task.mimeType.startsWith("audio/")
+        onEngineModeChanged(task.id, if (NativeTransferBridge.isNativeLoaded) "HLS + C++ JNI" else "HLS MERGE")
 
         // 1. Resolve playlist (dereference master playlist if needed)
         var targetPlaylistUrl = task.url
-        var playlistText = fetchText(targetPlaylistUrl, headers)
+        var playlistText = fetchTextResilient(task.id, targetPlaylistUrl, task.sourcePageUrl, headers)
             ?: throw IOException("Failed to fetch HLS playlist.")
 
         if (ManifestParser.isHlsMasterPlaylist(playlistText)) {
@@ -58,7 +122,7 @@ class HlsAndSplitTransferExecutor(
                 ?: variants.firstOrNull()
                 ?: throw IOException("No playable HLS variants found in master playlist.")
             targetPlaylistUrl = chosen.videoUrl
-            playlistText = fetchText(targetPlaylistUrl, headers)
+            playlistText = fetchTextResilient(task.id, targetPlaylistUrl, task.sourcePageUrl, headers)
                 ?: throw IOException("Failed to fetch selected HLS variant.")
         }
 
@@ -71,7 +135,7 @@ class HlsAndSplitTransferExecutor(
         }
 
         val audioPlaylist = task.audioSourceUrl?.takeIf { it.isNotBlank() }?.let { aUrl ->
-            fetchText(aUrl, headers)?.let { ManifestParser.parseHlsMediaPlaylist(aUrl, it) }
+            fetchTextResilient(task.id, aUrl, task.sourcePageUrl, headers)?.let { ManifestParser.parseHlsMediaPlaylist(aUrl, it) }
         }
 
         val totalSegments = mediaPlaylist.segments.size + (audioPlaylist?.segments?.size ?: 0)
@@ -86,6 +150,7 @@ class HlsAndSplitTransferExecutor(
             destDir = videoDir,
             outputFile = File(workDir, if (mediaPlaylist.initSegmentUrl != null) "primary.mp4" else "primary.ts"),
             headers = headers,
+            sourcePageUrl = task.sourcePageUrl,
             totalSegments = totalSegments,
             totalBytesDownloaded = totalBytesDownloaded,
             completedCount = completedCount,
@@ -102,6 +167,7 @@ class HlsAndSplitTransferExecutor(
                 destDir = audioDir,
                 outputFile = File(workDir, if (audioPlaylist.initSegmentUrl != null) "audio.mp4" else "audio.ts"),
                 headers = headers,
+                sourcePageUrl = task.sourcePageUrl,
                 totalSegments = totalSegments,
                 totalBytesDownloaded = totalBytesDownloaded,
                 completedCount = completedCount,
@@ -128,7 +194,11 @@ class HlsAndSplitTransferExecutor(
             }
         }
 
-        val finalSize = finalLocal.length().coerceAtLeast(totalBytesDownloaded.get()).coerceAtLeast(1L)
+        val finalSize = finalLocal.length().coerceAtLeast(totalBytesDownloaded.get())
+        if (finalLocal.length() < DownloadProber.MIN_VALID_MEDIA_BYTES) {
+            runCatching { workDir.deleteRecursively() }
+            throw IOException("Merged HLS media output too small (${finalLocal.length()} B)")
+        }
         val exportedUri = storageExporter.exportCompletedFile(
             tempFile = finalLocal,
             fileName = finalName,
@@ -139,6 +209,52 @@ class HlsAndSplitTransferExecutor(
     }
 
     suspend fun executeSplitMux(
+        task: DownloadTaskEntity,
+        headers: Map<String, String>,
+        onProgressUpdate: (downloadedBytes: Long, speedBps: Long, percent: Int) -> Unit
+    ): TransferOutcome {
+        var currentTask = task
+        var currentHeaders = headers
+        var refreshes = 0
+        while (true) {
+            try {
+                return executeSplitMuxAttempt(currentTask, currentHeaders, onProgressUpdate)
+            } catch (exp: HttpStreamExpiredException) {
+                val refresher = streamRefresher
+                if (refreshes < 2 && refresher != null && !currentTask.sourcePageUrl.isNullOrBlank()) {
+                    refreshes++
+                    repository.updateTaskStatus(
+                        currentTask.id,
+                        DownloadStatus.PROBING,
+                        "Refreshing expired stream link..."
+                    )
+                    val refreshed = runCatching { refresher.invoke(currentTask) }.getOrNull()
+                    if (refreshed != null && refreshed.videoUrl.isNotBlank()) {
+                        runCatching {
+                            storageExporter.resolveConfinedFile(storageExporter.partialDir(), "mux_work_${currentTask.id}")
+                                .deleteRecursively()
+                        }
+                        val mergedHeaders = refreshed.headers.ifEmpty { currentHeaders }
+                        currentTask = currentTask.copy(
+                            url = refreshed.videoUrl,
+                            audioSourceUrl = refreshed.audioUrl ?: currentTask.audioSourceUrl,
+                            headersJson = if (mergedHeaders.isEmpty()) null else JSONObject(mergedHeaders).toString(),
+                            errorMessage = null,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        currentHeaders = mergedHeaders
+                        repository.updateTask(currentTask)
+                        repository.updateTaskStatus(currentTask.id, DownloadStatus.ACTIVE, null)
+                        continue
+                    }
+                }
+                AppErrorHandler.record("DASH Mux Transfer", exp)
+                throw exp
+            }
+        }
+    }
+
+    private suspend fun executeSplitMuxAttempt(
         task: DownloadTaskEntity,
         headers: Map<String, String>,
         onProgressUpdate: (downloadedBytes: Long, speedBps: Long, percent: Int) -> Unit
@@ -154,52 +270,97 @@ class HlsAndSplitTransferExecutor(
         val outMime = if (isWebmTarget) "video/webm" else "video/mp4"
         val mergedFile = File(workDir, "merged_output.$outExt")
 
+        onEngineModeChanged(task.id, if (NativeTransferBridge.isNativeLoaded) "C++ JNI MUX" else "DASH MUX")
+
         val initialBytes = (videoFile.takeIf { it.exists() }?.length() ?: 0L) +
             (audioFile.takeIf { it.exists() }?.length() ?: 0L)
         val bytesCount = AtomicLong(initialBytes)
         val startMs = System.currentTimeMillis()
         val lastDbPersistMs = AtomicLong(0L)
-        val expectedTotal = task.totalBytes
+        val vClen = ChromiumStreamBridge.extractClenFromUrl(task.url).coerceAtLeast(0L)
+        val aClen = ChromiumStreamBridge.extractClenFromUrl(audioUrl).coerceAtLeast(0L)
+        val expectedTotal = if (task.totalBytes > 0L) {
+            task.totalBytes
+        } else {
+            (vClen + aClen).takeIf { it > 0L } ?: -1L
+        }
+        if (task.totalBytes <= 0L && expectedTotal > 0L) {
+            runCatching { repository.updateTask(task.copy(totalBytes = expectedTotal)) }
+        }
 
-        suspend fun reportTransferProgress(forcePersist: Boolean = false) {
+        fun reportTransferProgress(forcePersist: Boolean = false) {
             val tot = bytesCount.get()
             val dtSec = ((System.currentTimeMillis() - startMs) / 1000L).coerceAtLeast(1L)
             val speed = tot / dtSec
             val pct = if (expectedTotal > 0L) {
                 ((tot * 85L) / expectedTotal).toInt().coerceIn(2, 85)
-            } else 45
+            } else {
+                ((tot.toDouble() / (tot + 8_000_000.0)) * 80.0).toInt().coerceIn(2, 80)
+            }
             onProgressUpdate(tot, speed, pct)
             val now = System.currentTimeMillis()
             val prev = lastDbPersistMs.get()
             if (forcePersist || now - prev >= 350L) {
                 if (lastDbPersistMs.compareAndSet(prev, now) || forcePersist) {
-                    repository.updateTaskProgress(task.id, tot, speed)
+                    launch(Dispatchers.IO) {
+                        runCatching { repository.updateTaskProgress(task.id, tot, speed) }
+                    }
                 }
             }
         }
 
         val vJob = async(Dispatchers.IO) {
-            downloadBinaryWithResumeAndRetry(task.url, videoFile, headers) { delta ->
+            downloadBinaryWithResumeAndRetry(
+                taskId = task.id,
+                url = task.url,
+                sourcePageUrl = task.sourcePageUrl,
+                dest = videoFile,
+                headers = headers
+            ) { delta ->
                 bytesCount.addAndGet(delta)
                 reportTransferProgress(false)
             }
         }
         val aJob = async(Dispatchers.IO) {
-            downloadBinaryWithResumeAndRetry(audioUrl, audioFile, headers) { delta ->
+            downloadBinaryWithResumeAndRetry(
+                taskId = task.id,
+                url = audioUrl,
+                sourcePageUrl = task.sourcePageUrl,
+                dest = audioFile,
+                headers = headers
+            ) { delta ->
                 bytesCount.addAndGet(delta)
                 reportTransferProgress(false)
             }
         }
         vJob.await()
         aJob.await()
-        reportTransferProgress(true)
+        repository.updateTaskProgress(
+            task.id,
+            bytesCount.get(),
+            bytesCount.get() / ((System.currentTimeMillis() - startMs) / 1000L).coerceAtLeast(1L)
+        )
+
+        if (NativeTransferBridge.inspectFileMagic(videoFile) == MediaMagicType.HTML ||
+            NativeTransferBridge.inspectFileMagic(audioFile) == MediaMagicType.HTML
+        ) {
+            throw IOException("Server returned HTML page instead of media track")
+        }
+        if (videoFile.length() < DownloadProber.MIN_VALID_MEDIA_BYTES ||
+            audioFile.length() < DownloadProber.MIN_VALID_MEDIA_BYTES
+        ) {
+            throw IOException("Downloaded track incomplete (${videoFile.length()} B video / ${audioFile.length()} B audio)")
+        }
 
         mediaStudioEngine.remuxFilesToMp4(videoFile, audioFile, mergedFile) { p ->
             val pct = (85 + (p * 15)).toInt().coerceIn(85, 99)
             onProgressUpdate(bytesCount.get(), 0L, pct)
         }
 
-        val finalSize = mergedFile.length().coerceAtLeast(bytesCount.get()).coerceAtLeast(1L)
+        val finalSize = mergedFile.length().coerceAtLeast(bytesCount.get())
+        if (mergedFile.length() < DownloadProber.MIN_VALID_MEDIA_BYTES) {
+            throw IOException("Muxed output file too small (${mergedFile.length()} B)")
+        }
         val finalName = ensureExtension(task.fileName, outExt)
         val exportedUri = storageExporter.exportCompletedFile(
             tempFile = mergedFile,
@@ -215,6 +376,7 @@ class HlsAndSplitTransferExecutor(
         destDir: File,
         outputFile: File,
         headers: Map<String, String>,
+        sourcePageUrl: String?,
         totalSegments: Int,
         totalBytesDownloaded: AtomicLong,
         completedCount: AtomicLong,
@@ -222,11 +384,11 @@ class HlsAndSplitTransferExecutor(
         taskId: Long,
         onProgressUpdate: (Long, Long, Int) -> Unit
     ): File = coroutineScope {
-        val aesKeyBytes = playlist.keyUrl?.let { fetchBytes(it, headers) }
+        val aesKeyBytes = playlist.keyUrl?.let { fetchBytes(taskId, it, sourcePageUrl, headers) }
         val initFile = playlist.initSegmentUrl?.let { initUrl ->
             val f = File(destDir, "init.mp4")
             if (!f.exists() || f.length() == 0L) {
-                downloadBinaryWithResumeAndRetry(initUrl, f, headers) {}
+                downloadBinaryWithResumeAndRetry(taskId, initUrl, sourcePageUrl, f, headers) {}
             }
             f
         }
@@ -239,11 +401,11 @@ class HlsAndSplitTransferExecutor(
                     val segFile = File(destDir, "seg_${seg.index.toString().padStart(5, '0')}.bin")
                     val doneMarker = File(destDir, "seg_${seg.index.toString().padStart(5, '0')}.done")
                     if (!doneMarker.exists() || !segFile.exists() || segFile.length() == 0L) {
-                        val rawBytes = fetchBytesWithRetry(seg.url, headers)
+                        val rawBytes = fetchBytesWithRetry(taskId, seg.url, sourcePageUrl, destDir, seg.index, headers)
                         val plainBytes = if (aesKeyBytes != null) {
                             decryptAes128(rawBytes, aesKeyBytes, playlist.keyIvHex, seg.index)
                         } else rawBytes
-                        segFile.writeBytes(plainBytes)
+                        NativeTransferBridge.writeChunk(segFile, 0L, plainBytes, plainBytes.size)
                         doneMarker.writeText("ok")
                         totalBytesDownloaded.addAndGet(plainBytes.size.toLong())
                     } else {
@@ -294,27 +456,67 @@ class HlsAndSplitTransferExecutor(
         return cipher.doFinal(cipherBytes)
     }
 
-    private fun fetchText(url: String, headers: Map<String, String>): String? {
+    private suspend fun fetchTextResilient(
+        taskId: Long,
+        url: String,
+        sourcePageUrl: String?,
+        headers: Map<String, String>
+    ): String? {
         if (!UrlSecurityValidator.isSafeNetworkTarget(url)) return null
-        return runCatching {
-            val req = buildRequest(url, headers)
-            okHttpClient.newCall(req).execute().use { resp ->
+        return try {
+            DownloadProber.executeResilientCall(
+                url = url,
+                headers = headers,
+                primaryClient = okHttpClient
+            ).use { resp ->
+                if (resp.code in EXPIRED_HTTP_CODES) {
+                    throw HttpStreamExpiredException(resp.code, "HTTP ${resp.code} fetching HLS playlist")
+                }
                 if (resp.isSuccessful) resp.body?.string() else null
             }
-        }.getOrNull()
+        } catch (exp: HttpStreamExpiredException) {
+            val bridge = chromiumStreamBridge ?: throw exp
+            onEngineModeChanged(taskId, "CHROMIUM BRIDGE")
+            bridge.fetchTextViaChromium(url, sourcePageUrl, headers)
+        }
     }
 
-    private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray? {
+    private suspend fun fetchBytes(
+        taskId: Long,
+        url: String,
+        sourcePageUrl: String?,
+        headers: Map<String, String>
+    ): ByteArray? {
         if (!UrlSecurityValidator.isSafeNetworkTarget(url)) return null
-        return runCatching {
-            val req = buildRequest(url, headers)
-            okHttpClient.newCall(req).execute().use { resp ->
+        val direct = runCatching {
+            DownloadProber.executeResilientCall(
+                url = url,
+                headers = headers,
+                primaryClient = okHttpClient
+            ).use { resp ->
                 if (resp.isSuccessful) resp.body?.bytes() else null
             }
         }.getOrNull()
+        if (direct != null) return direct
+        val bridge = chromiumStreamBridge ?: return null
+        onEngineModeChanged(taskId, "CHROMIUM BRIDGE")
+        val tmp = storageExporter.resolveConfinedFile(storageExporter.partialDir(), "key_${taskId}_${System.nanoTime()}.bin")
+        return runCatching {
+            bridge.downloadUrlToFile(url, sourcePageUrl, tmp, headers)
+            tmp.readBytes()
+        }.also {
+            runCatching { tmp.delete() }
+        }.getOrNull()
     }
 
-    private suspend fun fetchBytesWithRetry(url: String, headers: Map<String, String>): ByteArray {
+    private suspend fun fetchBytesWithRetry(
+        taskId: Long,
+        url: String,
+        sourcePageUrl: String?,
+        workDir: File,
+        segIndex: Int,
+        headers: Map<String, String>
+    ): ByteArray {
         if (!UrlSecurityValidator.isSafeNetworkTarget(url)) {
             throw IOException("Blocked restricted HLS segment URL")
         }
@@ -322,13 +524,29 @@ class HlsAndSplitTransferExecutor(
         repeat(3) { attempt ->
             if (!currentCoroutineContext().isActive) throw CancellationException()
             try {
-                val req = buildRequest(url, headers)
-                okHttpClient.newCall(req).execute().use { resp ->
+                DownloadProber.executeResilientCall(
+                    url = url,
+                    headers = headers,
+                    primaryClient = okHttpClient
+                ).use { resp ->
+                    if (resp.code in EXPIRED_HTTP_CODES) {
+                        throw HttpStreamExpiredException(resp.code, "HTTP ${resp.code} on HLS segment")
+                    }
                     if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} on segment")
                     return resp.body?.bytes() ?: throw IOException("Empty segment body")
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (exp: HttpStreamExpiredException) {
+                val bridge = chromiumStreamBridge ?: throw exp
+                onEngineModeChanged(taskId, "CHROMIUM BRIDGE")
+                val segTmp = File(workDir, "bridge_seg_$segIndex.tmp")
+                return try {
+                    bridge.downloadUrlToFile(url, sourcePageUrl, segTmp, headers)
+                    segTmp.readBytes()
+                } finally {
+                    runCatching { segTmp.delete() }
+                }
             } catch (e: Exception) {
                 lastErr = e
                 kotlinx.coroutines.delay(400L * (attempt + 1))
@@ -338,10 +556,12 @@ class HlsAndSplitTransferExecutor(
     }
 
     private suspend fun downloadBinaryWithResumeAndRetry(
+        taskId: Long,
         url: String,
+        sourcePageUrl: String?,
         dest: File,
         headers: Map<String, String>,
-        onChunkBytes: suspend (Long) -> Unit
+        onChunkBytes: (Long) -> Unit
     ) {
         if (!UrlSecurityValidator.isSafeNetworkTarget(url)) {
             throw IOException("Blocked restricted media track URL")
@@ -350,47 +570,97 @@ class HlsAndSplitTransferExecutor(
         repeat(3) { attempt ->
             if (!currentCoroutineContext().isActive) throw CancellationException()
             try {
-                val existingBytes = if (dest.exists()) dest.length() else 0L
-                val rb = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", headers["User-Agent"] ?: DownloadProber.DESKTOP_UA)
-                    .header("Accept", "*/*")
-                headers.forEach { (k, v) ->
-                    if (k.isNotBlank() && v.isNotBlank() && !k.equals("User-Agent", true)) {
-                        rb.header(k, v)
-                    }
-                }
-                if (existingBytes > 0L) {
-                    rb.header("Range", "bytes=$existingBytes-")
-                }
+                while (true) {
+                    if (!currentCoroutineContext().isActive) throw CancellationException()
+                    val existingBytes = if (dest.exists()) dest.length() else 0L
+                    val rangeHeader = if (existingBytes > 0L) "bytes=$existingBytes-" else null
 
-                okHttpClient.newCall(rb.build()).execute().use { resp ->
-                    if (resp.code == 416 && existingBytes > 0L) {
-                        // Already completely downloaded
-                        return
-                    }
-                    if (!resp.isSuccessful && resp.code != 206) {
-                        throw IOException("HTTP ${resp.code} downloading track")
-                    }
-                    val body = resp.body ?: throw IOException("Empty track body")
-                    val appendMode = resp.code == 206 && existingBytes > 0L
-                    FileOutputStream(dest, appendMode).use { out ->
+                    var needsNextChunk = false
+                    DownloadProber.executeResilientCall(
+                        url = url,
+                        headers = headers,
+                        rangeHeader = rangeHeader,
+                        includeChunkedFallback = existingBytes == 0L,
+                        primaryClient = okHttpClient
+                    ).use { resp ->
+                        if (resp.code == 416) {
+                            if (existingBytes >= 64L) return
+                            dest.delete()
+                            throw IOException("HTTP 416 empty range mismatch")
+                        }
+                        if (resp.code in EXPIRED_HTTP_CODES) {
+                            throw HttpStreamExpiredException(resp.code, "HTTP ${resp.code} downloading track")
+                        }
+                        if (!resp.isSuccessful && resp.code != 206) {
+                            throw IOException("HTTP ${resp.code} downloading track")
+                        }
+                        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                        if (DownloadProber.isNonMediaContentType(contentType)) {
+                            if (dest.exists() && dest.length() == 0L) dest.delete()
+                            throw IOException("Server returned non-media content ($contentType) instead of media track")
+                        }
+
+                        val body = resp.body ?: throw IOException("Empty track body")
+                        var writeOffset = if (resp.code == 206 && existingBytes > 0L) existingBytes else {
+                            if (dest.exists() && existingBytes > 0L) dest.delete()
+                            0L
+                        }
+                        var checkedHeaderMagic = writeOffset > 0L
+
                         body.byteStream().use { input ->
                             val buf = ByteArray(32 * 1024)
                             var read: Int
                             while (currentCoroutineContext().isActive) {
                                 read = input.read(buf)
                                 if (read == -1) break
-                                out.write(buf, 0, read)
-                                onChunkBytes(read.toLong())
+                                if (!checkedHeaderMagic && read > 0) {
+                                    checkedHeaderMagic = true
+                                    if (NativeTransferBridge.inspectHeaderMagic(buf, read) == MediaMagicType.HTML) {
+                                        dest.delete()
+                                        throw IOException("Server returned HTML page instead of media stream")
+                                    }
+                                }
+                                val written = NativeTransferBridge.writeChunk(dest, writeOffset, buf, read)
+                                if (written < 0L) throw IOException("Native C++ chunk write error ($written)")
+                                writeOffset += written
+                                onChunkBytes(written)
                             }
                             if (!currentCoroutineContext().isActive) throw CancellationException()
                         }
+
+                        if (responseIsPartialWithRemaining(resp, dest)) {
+                            needsNextChunk = true
+                        }
+                    }
+
+                    if (!needsNextChunk) {
+                        return
                     }
                 }
-                return
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (exp: HttpStreamExpiredException) {
+                val bridge = chromiumStreamBridge ?: throw exp
+                onEngineModeChanged(taskId, "CHROMIUM BRIDGE")
+                val prevLen = if (dest.exists()) dest.length() else 0L
+                if (prevLen > 0L) {
+                    onChunkBytes(-prevLen)
+                }
+                if (dest.exists()) dest.delete()
+                val expectedLen = ChromiumStreamBridge.extractClenFromUrl(url)
+                bridge.downloadUrlToFile(
+                    url = url,
+                    sourcePageUrl = sourcePageUrl,
+                    destFile = dest,
+                    headers = headers,
+                    offsetStart = 0L,
+                    expectedTotalBytes = expectedLen,
+                    preferQueryRange = url.contains("googlevideo.com", ignoreCase = true),
+                    requireMinMediaBytes = true
+                ) { delta, _, _ ->
+                    onChunkBytes(delta)
+                }
+                return
             } catch (e: Exception) {
                 lastError = e
                 kotlinx.coroutines.delay(650L * (attempt + 1))
@@ -399,22 +669,29 @@ class HlsAndSplitTransferExecutor(
         throw lastError ?: IOException("Failed to download media track")
     }
 
-    private fun buildRequest(url: String, headers: Map<String, String>): Request {
-        val rb = Request.Builder()
-            .url(url)
-            .header("User-Agent", headers["User-Agent"] ?: DownloadProber.DESKTOP_UA)
-            .header("Accept", "*/*")
-        headers.forEach { (k, v) ->
-            if (k.isNotBlank() && v.isNotBlank() && !k.equals("User-Agent", true)) {
-                rb.header(k, v)
-            }
-        }
-        return rb.build()
+    private fun responseIsPartialWithRemaining(resp: okhttp3.Response, dest: File): Boolean {
+        if (resp.code != 206) return false
+        val rangeMeta = parseContentRangeWindow(resp.header("Content-Range")) ?: return false
+        return rangeMeta.second > 0L &&
+            (rangeMeta.first + 1L) < rangeMeta.second &&
+            dest.length() < rangeMeta.second
+    }
+
+    /** Returns Pair(rangeEndInclusive, totalBytes) if parseable from `Content-Range: bytes X-Y/TOTAL`. */
+    private fun parseContentRangeWindow(header: String?): Pair<Long, Long>? {
+        if (header.isNullOrBlank()) return null
+        val match = Regex("bytes\\s+\\d+-(\\d+)/(\\d+)", RegexOption.IGNORE_CASE).find(header) ?: return null
+        val end = match.groupValues.getOrNull(1)?.toLongOrNull() ?: return null
+        val total = match.groupValues.getOrNull(2)?.toLongOrNull() ?: return null
+        return end to total
     }
 
     private fun ensureExtension(name: String, ext: String): String {
         val base = name.substringBeforeLast('.').ifBlank { "gn_media_${System.currentTimeMillis()}" }
         return "$base.$ext"
     }
-}
 
+    companion object {
+        val EXPIRED_HTTP_CODES = setOf(401, 403, 410)
+    }
+}

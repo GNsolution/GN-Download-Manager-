@@ -63,6 +63,8 @@ data class DownloadTaskEntity(
     val audioSourceUrl: String? = null,
     val extractAudioAfterDownload: Boolean = false,
     val headersJson: String? = null,
+    val sourcePageUrl: String? = null,
+    val preferredHeight: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )

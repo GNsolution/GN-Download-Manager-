@@ -71,7 +71,9 @@ object UrlSecurityValidator {
         return resolved.none { isRestrictedInetAddress(it) }
     }
 
-    fun safeDns(): Dns = object : Dns {
+    fun safeDns(): Dns = safeDns(preferIpv4 = false)
+
+    fun safeDns(preferIpv4: Boolean): Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             val cleanHost = hostname.trim().lowercase().removePrefix("[").removeSuffix("]")
             if (cleanHost in BLOCKED_HOST_EXACT || BLOCKED_HOST_SUFFIXES.any { cleanHost.endsWith(it) }) {
@@ -82,7 +84,11 @@ object UrlSecurityValidator {
             if (filtered.isEmpty()) {
                 throw UnknownHostException("Restricted private or loopback address blocked")
             }
-            return filtered
+            return if (preferIpv4) {
+                filtered.sortedBy { if (it is Inet4Address) 0 else 1 }
+            } else {
+                filtered
+            }
         }
     }
 

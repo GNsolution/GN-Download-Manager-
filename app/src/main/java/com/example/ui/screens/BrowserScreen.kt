@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -47,16 +48,22 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MovieFilter
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -68,8 +75,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,6 +88,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -90,14 +100,17 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.browser.DetectedStream
+import com.example.browser.DetectorAssetLoader
 import com.example.browser.GnMediaJsBridge
 import com.example.browser.SnifferUrlMatcher
 import com.example.data.feed.MediaDownloadOption
 import com.example.data.feed.ResolvedPlaybackMedia
+import com.example.ui.components.TechnicalSurfaceCard
 import com.example.ui.components.UnifiedQualityPickerSheet
 import com.example.ui.theme.gnColors
 import com.example.ui.viewmodel.BrowserViewModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val QUICK_BOOKMARKS = listOf(
     "YouTube" to "https://m.youtube.com",
@@ -117,15 +130,20 @@ private fun buildWebStreamHeaders(
     capturedHeaders: Map<String, String> = emptyMap(),
     webViewUserAgent: String? = null
 ): Map<String, String> {
-    val cookie = runCatching {
-        CookieManager.getInstance().getCookie(mediaUrl)
-            ?: CookieManager.getInstance().getCookie(pageUrl)
-    }.getOrNull()
+    val isSignedCdn = com.example.download.DownloadProber.isSignedCdnUrl(mediaUrl)
+    val cookie = if (isSignedCdn) {
+        null
+    } else {
+        runCatching {
+            CookieManager.getInstance().getCookie(mediaUrl)
+                ?: CookieManager.getInstance().getCookie(pageUrl)
+        }.getOrNull()
+    }
     return buildMap {
         capturedHeaders.forEach { (k, v) ->
             if (k.isNotBlank() && v.isNotBlank()) put(k, v)
         }
-        if (containsKey("Referer").not() && (pageUrl.startsWith("http://") || pageUrl.startsWith("https://"))) {
+        if (!isSignedCdn && !containsKey("Referer") && (pageUrl.startsWith("http://") || pageUrl.startsWith("https://"))) {
             put("Referer", pageUrl)
         }
         if (!cookie.isNullOrBlank()) {
@@ -138,6 +156,12 @@ private fun buildWebStreamHeaders(
         }
         if (!effectiveUa.isNullOrBlank()) {
             put("User-Agent", effectiveUa)
+        }
+    }.let { rawMap ->
+        if (isSignedCdn) {
+            com.example.download.DownloadProber.sanitizeCdnHeaders(mediaUrl, rawMap, stripCookies = true)
+        } else {
+            rawMap
         }
     }
 }
@@ -157,6 +181,14 @@ fun BrowserScreen(
     val navTrigger by viewModel.navigationTrigger.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    val context = LocalContext.current
+    val defaultMobileUa = remember(context) { WebSettings.getDefaultUserAgent(context) }
+    val detectorScript = remember(context) {
+        DetectorAssetLoader.buildDetectorInjectionScript(context, showOverlay = true)
+    }
+    val smartInjectScript = remember(detectorScript) {
+        "if (window.__gnSnifferInstalled) { if (window.__gnScanDom) window.__gnScanDom(); } else {\n$detectorScript\n}"
+    }
 
     var urlBarText by rememberSaveable { mutableStateOf(state.currentUrl) }
     var isUrlFocused by remember { mutableStateOf(false) }
@@ -165,41 +197,121 @@ fun BrowserScreen(
     var webViewGeneration by remember { mutableIntStateOf(0) }
     var rendererCrashedCount by remember { mutableIntStateOf(0) }
     var lastInjectedHistoryUrl by remember { mutableStateOf("") }
+    var lastConsumedNavId by rememberSaveable { mutableLongStateOf(0L) }
+    var pageErrorMessage by remember { mutableStateOf<String?>(null) }
+    val coroutineScope = rememberCoroutineScope()
+
+    fun effectiveUserAgent(desktop: Boolean, cleanSafari: Boolean): String = when {
+        cleanSafari -> SnifferUrlMatcher.SAFARI_IOS_UA
+        desktop -> com.example.download.DownloadProber.CHROME_DESKTOP_UA
+        else -> defaultMobileUa
+    }
+
+    var lastAutoResolvedStreamCount by remember { mutableIntStateOf(0) }
 
     fun triggerQualitySheetOpen() {
-        webViewRef?.evaluateJavascript(SnifferUrlMatcher.INJECT_SNIFFER_SCRIPT, null)
-        val headers = buildWebStreamHeaders(
-            mediaUrl = state.currentUrl,
-            pageUrl = state.currentUrl,
-            desktopUa = state.desktopUserAgent,
-            webViewUserAgent = webViewRef?.settings?.userAgentString
-        )
+        lastAutoResolvedStreamCount = state.pageStreams.size
+        val wv = webViewRef
         showMediaSheet = true
-        viewModel.openQualityPickerForPage(headers)
+        if (wv == null) {
+            val headers = buildWebStreamHeaders(
+                mediaUrl = state.currentUrl,
+                pageUrl = state.currentUrl,
+                desktopUa = state.desktopUserAgent,
+                webViewUserAgent = null
+            )
+            viewModel.openQualityPickerForPage(headers)
+            return
+        }
+        wv.evaluateJavascript(smartInjectScript, null)
+        val probeScript = """
+            (function(){
+                try {
+                    var can = document.querySelector('link[rel="canonical"]');
+                    var ogU = document.querySelector('meta[property="og:url"]');
+                    var h = document.querySelector('ytm-slim-video-information-renderer h2, ytd-watch-metadata h1 yt-formatted-string, meta[property="og:title"]');
+                    var t = h ? (h.content || h.textContent || '') : '';
+                    return JSON.stringify({
+                        href: window.location.href || '',
+                        canonical: (can && can.href) || (ogU && ogU.content) || '',
+                        title: t || document.title || ''
+                    });
+                } catch (e) {
+                    return '{}';
+                }
+            })();
+        """.trimIndent()
+        wv.evaluateJavascript(probeScript) { rawJson ->
+            var liveUrl: String? = wv.url
+            var liveTitle: String? = wv.title
+            runCatching {
+                val unquoted = org.json.JSONObject("{\"v\":$rawJson}").optString("v")
+                if (unquoted.startsWith("{")) {
+                    val obj = org.json.JSONObject(unquoted)
+                    val canonical = obj.optString("canonical").trim()
+                    val href = obj.optString("href").trim()
+                    val title = obj.optString("title").trim()
+                    if (canonical.startsWith("http")) liveUrl = canonical
+                    else if (href.startsWith("http")) liveUrl = href
+                    if (title.isNotBlank()) liveTitle = title
+                }
+            }
+            val effectivePageUrl = liveUrl?.takeIf { it.startsWith("http") } ?: state.currentUrl
+            val headers = buildWebStreamHeaders(
+                mediaUrl = effectivePageUrl,
+                pageUrl = effectivePageUrl,
+                desktopUa = state.desktopUserAgent,
+                webViewUserAgent = wv.settings.userAgentString
+            )
+            viewModel.openQualityPickerForPage(
+                baseHeaders = headers,
+                urlOverride = effectivePageUrl,
+                titleOverride = liveTitle
+            )
+        }
+    }
+
+    LaunchedEffect(showMediaSheet, state.currentUrl) {
+        if (!showMediaSheet) {
+            lastAutoResolvedStreamCount = 0
+        }
+    }
+
+    LaunchedEffect(state.pageStreams.size, showMediaSheet, isResolvingQuality) {
+        if (showMediaSheet &&
+            !isResolvingQuality &&
+            state.pageStreams.size > lastAutoResolvedStreamCount &&
+            resolvedQualityResult?.variants.isNullOrEmpty()
+        ) {
+            lastAutoResolvedStreamCount = state.pageStreams.size
+            triggerQualitySheetOpen()
+        }
     }
 
     LaunchedEffect(state.currentUrl, isUrlFocused) {
         if (!isUrlFocused) {
             urlBarText = state.currentUrl
         }
+        viewModel.chromiumStreamBridge.updateLivePageUrl(state.currentUrl)
     }
 
-    LaunchedEffect(navTrigger) {
-        navTrigger?.let { (_, targetUrl) ->
+    LaunchedEffect(navTrigger, webViewRef) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        val (navId, targetUrl) = navTrigger ?: return@LaunchedEffect
+        if (navId != lastConsumedNavId) {
+            lastConsumedNavId = navId
             rendererCrashedCount = 0
-            webViewRef?.loadUrl(targetUrl)
+            pageErrorMessage = null
+            wv.loadUrl(targetUrl)
         }
     }
 
-    LaunchedEffect(state.desktopUserAgent) {
+    LaunchedEffect(state.desktopUserAgent, state.cleanSafariMode) {
         webViewRef?.let { wv ->
-            val targetUa = if (state.desktopUserAgent) {
-                com.example.download.DownloadProber.CHROME_DESKTOP_UA
-            } else {
-                com.example.download.DownloadProber.DESKTOP_UA
-            }
+            val targetUa = effectiveUserAgent(state.desktopUserAgent, state.cleanSafariMode)
             if (wv.settings.userAgentString != targetUa) {
                 wv.settings.userAgentString = targetUa
+                pageErrorMessage = null
                 wv.reload()
             }
         }
@@ -224,8 +336,11 @@ fun BrowserScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            webViewRef?.stopLoading()
-            webViewRef?.destroy()
+            webViewRef?.let { wv ->
+                viewModel.chromiumStreamBridge.detachLiveWebView(wv)
+                wv.stopLoading()
+                wv.destroy()
+            }
             webViewRef = null
         }
     }
@@ -273,7 +388,7 @@ fun BrowserScreen(
                             onClick = { webViewRef?.goBack() },
                             enabled = state.canGoBack,
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(48.dp)
                                 .testTag("browser_back_button")
                         ) {
                             Icon(
@@ -295,6 +410,15 @@ fun BrowserScreen(
                                     stringResource(R.string.browser_url_hint),
                                     maxLines = 1,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            },
+                            leadingIcon = {
+                                val isHttps = state.currentUrl.startsWith("https://", ignoreCase = true)
+                                Icon(
+                                    imageVector = if (isHttps) Icons.Default.Lock else Icons.Default.Public,
+                                    contentDescription = if (isHttps) "HTTPS secure connection" else "Web address",
+                                    tint = if (isHttps) gn.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
                                 )
                             },
                             trailingIcon = {
@@ -325,6 +449,7 @@ fun BrowserScreen(
                                 onGo = {
                                     keyboard?.hide()
                                     focusManager.clearFocus()
+                                    pageErrorMessage = null
                                     viewModel.resolveAndLoad(urlBarText)
                                 }
                             ),
@@ -336,10 +461,11 @@ fun BrowserScreen(
 
                         IconButton(
                             onClick = {
+                                pageErrorMessage = null
                                 if (state.isLoading) webViewRef?.stopLoading() else webViewRef?.reload()
                             },
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(48.dp)
                                 .testTag("browser_reload_button")
                         ) {
                             Icon(
@@ -352,7 +478,7 @@ fun BrowserScreen(
                         IconButton(
                             onClick = { triggerQualitySheetOpen() },
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(48.dp)
                                 .scale(pulseScale)
                                 .testTag("browser_detected_media_button")
                         ) {
@@ -422,6 +548,49 @@ fun BrowserScreen(
                                 modifier = Modifier.testTag("browser_ua_toggle")
                             )
                         }
+                        item {
+                            FilterChip(
+                                selected = state.cleanSafariMode,
+                                onClick = { viewModel.toggleCleanSafariMode() },
+                                label = {
+                                    Text(
+                                        "Clean HLS",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                modifier = Modifier.testTag("browser_clean_hls_toggle")
+                            )
+                        }
+                        if (state.hasBlobPlayerOnPage && state.pageStreams.isEmpty()) {
+                            item {
+                                FilterChip(
+                                    selected = true,
+                                    onClick = {
+                                        webViewRef?.evaluateJavascript(smartInjectScript, null)
+                                        webViewRef?.evaluateJavascript(SnifferUrlMatcher.PLAY_TO_CAPTURE_SCRIPT, null)
+                                        onShowMessage("Playing video to capture downloadable streams...")
+                                        coroutineScope.launch {
+                                            delay(1700L)
+                                            webViewRef?.evaluateJavascript("if (window.__gnScanDom) window.__gnScanDom();", null)
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayArrow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            stringResource(R.string.browser_play_capture),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("browser_play_capture_chip")
+                                )
+                            }
+                        }
                         items(QUICK_BOOKMARKS) { (label, url) ->
                             FilterChip(
                                 selected = state.currentUrl.startsWith(url),
@@ -481,13 +650,20 @@ fun BrowserScreen(
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
+                                val initialSnap = viewModel.uiState.value
+                                val startUrl = viewModel.navigationTrigger.value?.also { (id, _) ->
+                                    lastConsumedNavId = id
+                                }?.second ?: initialSnap.currentUrl
                                 WebView(ctx).apply {
                                     webViewRef = this
+                                    isFocusable = true
+                                    isFocusableInTouchMode = true
                                     runCatching {
                                         setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                                     }
                                     settings.javaScriptEnabled = true
                                     settings.domStorageEnabled = true
+                                    settings.databaseEnabled = true
                                     settings.allowFileAccess = false
                                     settings.allowContentAccess = false
                                     @Suppress("DEPRECATION")
@@ -499,11 +675,14 @@ fun BrowserScreen(
                                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                     settings.useWideViewPort = true
                                     settings.loadWithOverviewMode = true
-                                    settings.userAgentString = if (state.desktopUserAgent) {
-                                        com.example.download.DownloadProber.CHROME_DESKTOP_UA
-                                    } else {
-                                        com.example.download.DownloadProber.DESKTOP_UA
-                                    }
+                                    settings.builtInZoomControls = true
+                                    settings.displayZoomControls = false
+                                    settings.setSupportMultipleWindows(false)
+                                    settings.javaScriptCanOpenWindowsAutomatically = false
+                                    settings.userAgentString = effectiveUserAgent(
+                                        desktop = initialSnap.desktopUserAgent,
+                                        cleanSafari = initialSnap.cleanSafariMode
+                                    )
                                     runCatching {
                                         CookieManager.getInstance().setAcceptCookie(true)
                                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -514,10 +693,21 @@ fun BrowserScreen(
                                             currentPageUrlProvider = { viewModel.uiState.value.currentUrl },
                                             currentPageTitleProvider = { viewModel.uiState.value.pageTitle },
                                             onMediaDetected = { stream -> viewModel.onStreamDetected(stream) },
-                                            onBlobPlayerDetected = { viewModel.onBlobPlayerDetected() }
+                                            onBlobPlayerDetected = { viewModel.onBlobPlayerDetected() },
+                                            onOpenPickerRequested = {
+                                                post { triggerQualitySheetOpen() }
+                                            },
+                                            onPageStateUpdated = { updatedUrl, updatedTitle ->
+                                                post { viewModel.onJsPageStateUpdated(updatedUrl, updatedTitle) }
+                                            }
                                         ),
                                         "GnMediaBridge"
                                     )
+                                    addJavascriptInterface(
+                                        viewModel.chromiumStreamBridge.jsInterface,
+                                        "GnChunkBridge"
+                                    )
+                                    viewModel.chromiumStreamBridge.attachLiveWebView(this, startUrl)
 
                                     setDownloadListener { url, userAgent, _, mimeType, _ ->
                                         if (url.startsWith("http://") || url.startsWith("https://")) {
@@ -544,158 +734,259 @@ fun BrowserScreen(
                                             )
                                         }
 
-                                override fun onReceivedTitle(view: WebView?, title: String?) {
-                                    viewModel.updatePageStatus(
-                                        url = view?.url,
-                                        title = title,
-                                        isLoading = view?.progress?.let { it < 100 } ?: false,
-                                        progress = view?.progress ?: 100,
-                                        canGoBack = view?.canGoBack() == true,
-                                        canGoForward = view?.canGoForward() == true
-                                    )
-                                }
-                            }
-
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): Boolean {
-                                    val target = request?.url?.toString().orEmpty()
-                                    val lowerTarget = target.lowercase()
-                                    if (!com.example.security.UrlSecurityValidator.isSafeExternalHttpUrlSyntaxOnly(target)) {
-                                        // Block external app intents (vnd.youtube://, intent://, file://, local IPs)
-                                        return true
-                                    }
-                                    if (lowerTarget.contains("accounts.google.com/servicelogin") ||
-                                        lowerTarget.contains("accounts.google.com/v3/signin") ||
-                                        lowerTarget.contains("accounts.google.com/interactivelogin")
-                                    ) {
-                                        onShowMessage("Sign-in prompt bypassed — guest mode active")
-                                        return true
-                                    }
-                                    return false
-                                }
-
-                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                    if (!url.isNullOrBlank()) {
-                                        viewModel.onNewPageStarted(url)
-                                    }
-                                    viewModel.updatePageStatus(
-                                        url = url,
-                                        title = view?.title,
-                                        isLoading = true,
-                                        progress = 10,
-                                        canGoBack = view?.canGoBack() == true,
-                                        canGoForward = view?.canGoForward() == true
-                                    )
-                                }
-
-                                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
-                                    super.doUpdateVisitedHistory(view, url, isReload)
-                                    val spaChanged = !url.isNullOrBlank() && viewModel.onSpaRouteChanged(url)
-                                    viewModel.updatePageStatus(
-                                        url = url,
-                                        title = view?.title,
-                                        isLoading = view?.progress?.let { it < 100 } ?: false,
-                                        progress = view?.progress ?: 100,
-                                        canGoBack = view?.canGoBack() == true,
-                                        canGoForward = view?.canGoForward() == true
-                                    )
-                                    if (!url.isNullOrBlank() && (spaChanged || url != lastInjectedHistoryUrl)) {
-                                        lastInjectedHistoryUrl = url
-                                        if (spaChanged) {
-                                            view?.evaluateJavascript(
-                                                "if(window.__gnSeen){window.__gnSeen.clear();}delete window.__gnHooked;",
-                                                null
+                                        override fun onReceivedTitle(view: WebView?, title: String?) {
+                                            viewModel.updatePageStatus(
+                                                url = view?.url,
+                                                title = title,
+                                                isLoading = view?.progress?.let { it < 100 } ?: false,
+                                                progress = view?.progress ?: 100,
+                                                canGoBack = view?.canGoBack() == true,
+                                                canGoForward = view?.canGoForward() == true
                                             )
                                         }
-                                        view?.evaluateJavascript(SnifferUrlMatcher.INJECT_SNIFFER_SCRIPT, null)
                                     }
-                                }
 
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    view?.evaluateJavascript(SnifferUrlMatcher.INJECT_SNIFFER_SCRIPT, null)
-                                    viewModel.updatePageStatus(
-                                        url = url,
-                                        title = view?.title,
-                                        isLoading = false,
-                                        progress = 100,
-                                        canGoBack = view?.canGoBack() == true,
-                                        canGoForward = view?.canGoForward() == true
-                                    )
-                                }
-
-                                override fun shouldInterceptRequest(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): WebResourceResponse? {
-                                    val reqUrl = request?.url?.toString().orEmpty()
-                                    val reqHeadersMap = request?.requestHeaders.orEmpty()
-                                    val cookie = runCatching {
-                                        CookieManager.getInstance().getCookie(reqUrl)
-                                            ?: CookieManager.getInstance().getCookie(viewModel.uiState.value.currentUrl)
-                                    }.getOrNull()
-                                    val captured = buildMap {
-                                        reqHeadersMap.forEach { (k, v) ->
-                                            if (k.equals("Referer", true) ||
-                                                k.equals("Origin", true) ||
-                                                k.equals("User-Agent", true) ||
-                                                k.equals("Authorization", true)
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(
+                                            view: WebView?,
+                                            request: WebResourceRequest?
+                                        ): Boolean {
+                                            val target = request?.url?.toString().orEmpty()
+                                            val lowerTarget = target.lowercase()
+                                            if (!com.example.security.UrlSecurityValidator.isSafeExternalHttpUrlSyntaxOnly(target)) {
+                                                return true
+                                            }
+                                            if (lowerTarget.contains("accounts.google.com/servicelogin") ||
+                                                lowerTarget.contains("accounts.google.com/v3/signin") ||
+                                                lowerTarget.contains("accounts.google.com/interactivelogin")
                                             ) {
-                                                if (v.isNotBlank()) put(k, v)
+                                                onShowMessage("Sign-in prompt bypassed — guest mode active")
+                                                return true
+                                            }
+                                            return false
+                                        }
+
+                                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                            if (!url.isNullOrBlank() && !url.startsWith("chrome-error://")) {
+                                                pageErrorMessage = null
+                                                viewModel.onNewPageStarted(url)
+                                                viewModel.chromiumStreamBridge.updateLivePageUrl(url)
+                                            }
+                                            view?.evaluateJavascript(smartInjectScript, null)
+                                            viewModel.updatePageStatus(
+                                                url = url,
+                                                title = view?.title,
+                                                isLoading = true,
+                                                progress = 10,
+                                                canGoBack = view?.canGoBack() == true,
+                                                canGoForward = view?.canGoForward() == true
+                                            )
+                                        }
+
+                                        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                            super.doUpdateVisitedHistory(view, url, isReload)
+                                            val spaChanged = !url.isNullOrBlank() && viewModel.onSpaRouteChanged(url)
+                                            if (!url.isNullOrBlank()) {
+                                                viewModel.chromiumStreamBridge.updateLivePageUrl(url)
+                                            }
+                                            viewModel.updatePageStatus(
+                                                url = url,
+                                                title = view?.title,
+                                                isLoading = view?.progress?.let { it < 100 } ?: false,
+                                                progress = view?.progress ?: 100,
+                                                canGoBack = view?.canGoBack() == true,
+                                                canGoForward = view?.canGoForward() == true
+                                            )
+                                            if (!url.isNullOrBlank() && (spaChanged || url != lastInjectedHistoryUrl)) {
+                                                lastInjectedHistoryUrl = url
+                                                if (spaChanged) {
+                                                    view?.evaluateJavascript(
+                                                        "if(window.__gnResetSniffer){window.__gnResetSniffer();}else{window.__gnSeen=Object.create(null);}",
+                                                        null
+                                                    )
+                                                }
+                                                view?.evaluateJavascript(smartInjectScript, null)
                                             }
                                         }
-                                        if (!cookie.isNullOrBlank()) put("Cookie", cookie)
-                                    }
-                                    if (SnifferUrlMatcher.isMediaCandidate(reqUrl)) {
-                                        val mime = SnifferUrlMatcher.guessMime(reqUrl)
-                                        viewModel.onStreamDetected(
-                                            DetectedStream(
-                                                mediaUrl = reqUrl,
-                                                pageUrl = viewModel.uiState.value.currentUrl,
-                                                pageTitle = viewModel.uiState.value.pageTitle,
-                                                mimeType = mime,
-                                                qualityLabel = SnifferUrlMatcher.inferQualityLabel(reqUrl, mime),
-                                                requestHeaders = captured
-                                            )
-                                        )
-                                    } else if (SnifferUrlMatcher.isOpaqueRangeMediaProbeCandidate(reqUrl, reqHeadersMap)) {
-                                        viewModel.inspectOpaqueMediaCandidate(
-                                            url = reqUrl,
-                                            pageUrl = viewModel.uiState.value.currentUrl,
-                                            pageTitle = viewModel.uiState.value.pageTitle,
-                                            headers = captured
-                                        )
-                                    }
-                                    return super.shouldInterceptRequest(view, request)
-                                }
 
-                                override fun onRenderProcessGone(
-                                    view: WebView?,
-                                    detail: RenderProcessGoneDetail?
-                                ): Boolean {
-                                    runCatching {
-                                        (view?.parent as? android.view.ViewGroup)?.removeView(view)
-                                        view?.stopLoading()
-                                        view?.destroy()
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            view?.evaluateJavascript(smartInjectScript, null)
+                                            viewModel.updatePageStatus(
+                                                url = url,
+                                                title = view?.title,
+                                                isLoading = false,
+                                                progress = 100,
+                                                canGoBack = view?.canGoBack() == true,
+                                                canGoForward = view?.canGoForward() == true
+                                            )
+                                        }
+
+                                        override fun onReceivedError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            error: WebResourceError?
+                                        ) {
+                                            if (request?.isForMainFrame == true) {
+                                                val code = error?.errorCode ?: 0
+                                                // Ignore ERR_ABORTED (-1) triggered by user stop or redirect handoff
+                                                if (code != ERROR_UNKNOWN && code != -1) {
+                                                    val desc = error?.description?.toString().orEmpty()
+                                                        .ifBlank { "Network or host connection error" }
+                                                    pageErrorMessage = desc
+                                                }
+                                            }
+                                        }
+
+                                        override fun shouldInterceptRequest(
+                                            view: WebView?,
+                                            request: WebResourceRequest?
+                                        ): WebResourceResponse? {
+                                            val reqUrl = request?.url?.toString().orEmpty()
+                                            if (SnifferUrlMatcher.shouldIgnoreInterceptedRequest(request?.method, reqUrl)) {
+                                                return super.shouldInterceptRequest(view, request)
+                                            }
+                                            val reqHeadersMap = request?.requestHeaders.orEmpty()
+                                            val isSignedCdn = com.example.download.DownloadProber.isSignedCdnUrl(reqUrl)
+                                            val cookie = if (isSignedCdn) {
+                                                null
+                                            } else {
+                                                runCatching {
+                                                    CookieManager.getInstance().getCookie(reqUrl)
+                                                        ?: CookieManager.getInstance().getCookie(viewModel.uiState.value.currentUrl)
+                                                }.getOrNull()
+                                            }
+                                            val snap = viewModel.uiState.value
+                                            val defaultUa = effectiveUserAgent(snap.desktopUserAgent, snap.cleanSafariMode)
+                                            val captured = buildMap {
+                                                reqHeadersMap.forEach { (k, v) ->
+                                                    val keep = if (isSignedCdn) {
+                                                        k.equals("User-Agent", true) || k.equals("Authorization", true)
+                                                    } else {
+                                                        k.equals("Referer", true) ||
+                                                            k.equals("Origin", true) ||
+                                                            k.equals("User-Agent", true) ||
+                                                            k.equals("Authorization", true)
+                                                    }
+                                                    if (keep && v.isNotBlank()) put(k, v)
+                                                }
+                                                if (!containsKey("User-Agent")) {
+                                                    put("User-Agent", defaultUa)
+                                                }
+                                                if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                                            }
+                                            if (SnifferUrlMatcher.isMediaCandidate(reqUrl)) {
+                                                val mime = SnifferUrlMatcher.guessMime(reqUrl)
+                                                viewModel.onStreamDetected(
+                                                    DetectedStream(
+                                                        mediaUrl = reqUrl,
+                                                        pageUrl = viewModel.uiState.value.currentUrl,
+                                                        pageTitle = viewModel.uiState.value.pageTitle,
+                                                        mimeType = mime,
+                                                        qualityLabel = SnifferUrlMatcher.inferQualityLabel(reqUrl, mime),
+                                                        requestHeaders = captured
+                                                    )
+                                                )
+                                            } else if (SnifferUrlMatcher.isOpaqueRangeMediaProbeCandidate(reqUrl, reqHeadersMap)) {
+                                                viewModel.inspectOpaqueMediaCandidate(
+                                                    url = reqUrl,
+                                                    pageUrl = viewModel.uiState.value.currentUrl,
+                                                    pageTitle = viewModel.uiState.value.pageTitle,
+                                                    headers = captured
+                                                )
+                                            }
+                                            return super.shouldInterceptRequest(view, request)
+                                        }
+
+                                        override fun onRenderProcessGone(
+                                            view: WebView?,
+                                            detail: RenderProcessGoneDetail?
+                                        ): Boolean {
+                                            runCatching {
+                                                (view?.parent as? android.view.ViewGroup)?.removeView(view)
+                                                view?.stopLoading()
+                                                view?.destroy()
+                                            }
+                                            webViewRef = null
+                                            rendererCrashedCount += 1
+                                            if (rendererCrashedCount <= 2) {
+                                                webViewGeneration += 1
+                                                onShowMessage("Recovered browser page")
+                                            } else {
+                                                onShowMessage("Web renderer reset — tap Reload Page to continue")
+                                            }
+                                            return true
+                                        }
                                     }
-                                    webViewRef = null
-                                    rendererCrashedCount += 1
-                                    if (rendererCrashedCount <= 2) {
-                                        webViewGeneration += 1
-                                        onShowMessage("Recovered browser page")
-                                    } else {
-                                        onShowMessage("Web renderer reset — tap Reload Page to continue")
-                                    }
-                                    return true
+
+                                    loadUrl(startUrl)
                                 }
                             }
-
-                            loadUrl(state.currentUrl)
-                        }
+                        )
                     }
-                )
+                }
+
+                pageErrorMessage?.let { errDesc ->
+                    TechnicalSurfaceCard(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("browser_error_banner"),
+                        highlighted = true
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = gn.warning,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.browser_page_error_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Text(
+                                text = errDesc,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        pageErrorMessage = null
+                                        webViewRef?.reload()
+                                    },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("browser_error_retry_button")
+                                ) {
+                                    Text(stringResource(R.string.browser_retry))
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        pageErrorMessage = null
+                                        val cleanTarget = viewModel.prepareCleanModeReload()
+                                        webViewRef?.settings?.userAgentString = SnifferUrlMatcher.SAFARI_IOS_UA
+                                        webViewRef?.loadUrl(cleanTarget)
+                                    },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("browser_error_clean_hls_button")
+                                ) {
+                                    Text(stringResource(R.string.browser_clean_mode))
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -770,9 +1061,30 @@ fun BrowserScreen(
             noticeMessage = sheetData?.noticeMessage,
             defaultSegments = state.defaultSegments,
             onRescan = {
-                webViewRef?.evaluateJavascript(SnifferUrlMatcher.INJECT_SNIFFER_SCRIPT, null)
+                webViewRef?.evaluateJavascript(smartInjectScript, null)
                 triggerQualitySheetOpen()
                 onShowMessage("Rescanned page DOM and manifest streams")
+            },
+            onPlayToCapture = {
+                showMediaSheet = false
+                webViewRef?.evaluateJavascript(smartInjectScript, null)
+                webViewRef?.evaluateJavascript(SnifferUrlMatcher.PLAY_TO_CAPTURE_SCRIPT, null)
+                onShowMessage("Playing video to capture downloadable streams...")
+                coroutineScope.launch {
+                    delay(1700L)
+                    webViewRef?.evaluateJavascript("if (window.__gnScanDom) window.__gnScanDom();", null)
+                    delay(450L)
+                    if (viewModel.uiState.value.pageStreams.isNotEmpty()) {
+                        triggerQualitySheetOpen()
+                    }
+                }
+            },
+            onReloadCleanMode = {
+                showMediaSheet = false
+                val cleanTarget = viewModel.prepareCleanModeReload()
+                webViewRef?.settings?.userAgentString = SnifferUrlMatcher.SAFARI_IOS_UA
+                webViewRef?.loadUrl(cleanTarget)
+                onShowMessage("Reloading in Safari Clean HLS mode...")
             },
             onSearchOpenMedia = { queryTitle ->
                 showMediaSheet = false
@@ -796,7 +1108,8 @@ fun BrowserScreen(
                         qualityRank = if (v.isAudioOnly) 20 else v.height.coerceAtLeast(360),
                         audioUrl = v.audioUrl,
                         streamKind = v.streamKind,
-                        headers = v.headers
+                        headers = v.headers,
+                        sourcePageUrl = v.sourcePageUrl ?: state.currentUrl
                     )
                 }
                 onPlayMedia(

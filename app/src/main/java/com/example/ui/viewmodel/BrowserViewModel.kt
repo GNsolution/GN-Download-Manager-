@@ -28,6 +28,7 @@ data class BrowserUiState(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val desktopUserAgent: Boolean = false,
+    val cleanSafariMode: Boolean = false,
     val hasBlobPlayerOnPage: Boolean = false,
     val defaultSegments: Int = 4,
     val pageStreams: List<DetectedStream> = emptyList(),
@@ -40,6 +41,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val engine = app.downloadEngine
     private val prefsRepo = app.preferencesRepository
     private val linkResolver = app.mediaLinkResolver
+    val chromiumStreamBridge = app.chromiumStreamBridge
 
     private val _currentUrl = MutableStateFlow("https://archive.org/details/movies")
     private val _pageTitle = MutableStateFlow("Archive Open Movies")
@@ -47,6 +49,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _loadProgress = MutableStateFlow(0)
     private val _canGoBack = MutableStateFlow(false)
     private val _canGoForward = MutableStateFlow(false)
+    private val _cleanSafariMode = MutableStateFlow(false)
     private val _hasBlobPlayerOnPage = MutableStateFlow(false)
     private val _pageStreams = MutableStateFlow<List<DetectedStream>>(emptyList())
     private val _probedSizes = MutableStateFlow<Map<String, UrlProbeResult>>(emptyMap())
@@ -71,6 +74,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _canGoBack,
         _canGoForward,
         prefsRepo.preferences,
+        _cleanSafariMode,
         _hasBlobPlayerOnPage,
         _pageStreams,
         repository.recentSniffedMedia
@@ -85,10 +89,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             canGoBack = values[4] as Boolean,
             canGoForward = values[5] as Boolean,
             desktopUserAgent = prefs.desktopUserAgent,
-            hasBlobPlayerOnPage = values[7] as Boolean,
+            cleanSafariMode = values[7] as Boolean,
+            hasBlobPlayerOnPage = values[8] as Boolean,
             defaultSegments = prefs.defaultSegmentCount,
-            pageStreams = values[8] as List<DetectedStream>,
-            recentStreams = values[9] as List<SniffedMediaEntity>
+            pageStreams = values[9] as List<DetectedStream>,
+            recentStreams = values[10] as List<SniffedMediaEntity>
         )
     }.stateIn(
         scope = viewModelScope,
@@ -104,11 +109,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             trimmed.contains('.') && !trimmed.contains(' ') -> "https://$trimmed"
             else -> "https://duckduckgo.com/?q=${URLEncoder.encode(trimmed, "UTF-8")}"
         }
+        val sameVideo = isSameMediaRoute(_currentUrl.value, resolved)
         _currentUrl.value = resolved
-        _pageStreams.value = emptyList()
-        _hasBlobPlayerOnPage.value = false
-        _resolvedQualityResult.value = null
-        checkedCandidateUrls.clear()
+        if (!sameVideo) {
+            _pageStreams.value = emptyList()
+            _hasBlobPlayerOnPage.value = false
+            _resolvedQualityResult.value = null
+            checkedCandidateUrls.clear()
+        }
         _navigationTrigger.value = System.currentTimeMillis() to resolved
     }
 
@@ -131,19 +139,27 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var lastNormalizedRoute: String = "https://archive.org/details/movies"
 
     fun onNewPageStarted(url: String) {
+        val sameMedia = isSameMediaRoute(lastNormalizedRoute, url)
         lastNormalizedRoute = url.substringBefore('#')
         _currentUrl.value = url
-        _pageStreams.value = emptyList()
-        _hasBlobPlayerOnPage.value = false
-        _resolvedQualityResult.value = null
-        checkedCandidateUrls.clear()
+        if (!sameMedia) {
+            _pageStreams.value = emptyList()
+            _hasBlobPlayerOnPage.value = false
+            _resolvedQualityResult.value = null
+            checkedCandidateUrls.clear()
+        }
     }
 
     fun onSpaRouteChanged(url: String): Boolean {
         val normalized = url.substringBefore('#')
         if (normalized.isBlank() || normalized == lastNormalizedRoute) return false
+        val sameMedia = isSameMediaRoute(lastNormalizedRoute, url)
+        val wasBareRootToWatch = isRootLandingToWatchTransition(lastNormalizedRoute, normalized)
         lastNormalizedRoute = normalized
         _currentUrl.value = url
+        if (sameMedia || wasBareRootToWatch) {
+            return false
+        }
         _pageStreams.value = emptyList()
         _hasBlobPlayerOnPage.value = false
         _resolvedQualityResult.value = null
@@ -151,27 +167,74 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         return true
     }
 
+    fun onJsPageStateUpdated(pageUrl: String, pageTitle: String) {
+        val cleanUrl = pageUrl.trim()
+        if (cleanUrl.isNotBlank() && cleanUrl != _currentUrl.value) {
+            onSpaRouteChanged(cleanUrl)
+            chromiumStreamBridge.updateLivePageUrl(cleanUrl)
+        }
+        val cleanTitle = pageTitle.trim()
+        if (cleanTitle.isNotBlank() &&
+            !cleanTitle.equals("YouTube", ignoreCase = true) &&
+            !cleanTitle.equals("about:blank", ignoreCase = true)
+        ) {
+            _pageTitle.value = cleanTitle
+        }
+    }
+
     fun onBlobPlayerDetected() {
         _hasBlobPlayerOnPage.value = true
     }
 
-    fun openQualityPickerForPage(baseHeaders: Map<String, String>) {
+    fun prepareCleanModeReload(): String {
+        val current = _currentUrl.value
+        val ytId = com.example.data.feed.YouTubePublicStreamExtractor.extractYouTubeVideoId(current)
+        val cleanTarget = if (!ytId.isNullOrBlank()) {
+            "https://m.youtube.com/watch?v=$ytId&app=m&has_verified=1"
+        } else {
+            current
+        }
+        _cleanSafariMode.value = true
+        _pageStreams.value = emptyList()
+        _hasBlobPlayerOnPage.value = false
+        _resolvedQualityResult.value = null
+        checkedCandidateUrls.clear()
+        _currentUrl.value = cleanTarget
+        lastNormalizedRoute = cleanTarget
+        return cleanTarget
+    }
+
+    fun openQualityPickerForPage(
+        baseHeaders: Map<String, String>,
+        urlOverride: String? = null,
+        titleOverride: String? = null
+    ) {
         val snapshot = uiState.value
+        val effectiveUrl = urlOverride?.trim()?.takeIf {
+            com.example.security.UrlSecurityValidator.isSafeExternalHttpUrlSyntaxOnly(it)
+        } ?: snapshot.currentUrl
+        val effectiveTitle = titleOverride?.trim()?.takeIf {
+            it.isNotBlank() && !it.equals("YouTube", ignoreCase = true)
+        } ?: snapshot.pageTitle
+        if (effectiveUrl != snapshot.currentUrl || effectiveTitle != snapshot.pageTitle) {
+            onJsPageStateUpdated(effectiveUrl, effectiveTitle)
+        }
         _isResolvingQuality.value = true
         viewModelScope.launch {
             val result = runCatching {
                 linkResolver.expandSniffedStreams(
-                    pageTitle = snapshot.pageTitle,
-                    pageUrl = snapshot.currentUrl,
+                    pageTitle = effectiveTitle,
+                    pageUrl = effectiveUrl,
                     streams = snapshot.pageStreams,
                     hasBlobPlayerOnPage = snapshot.hasBlobPlayerOnPage,
-                    baseHeaders = baseHeaders
+                    baseHeaders = baseHeaders,
+                    isBrowserContext = true
                 )
             }.getOrElse { err ->
                 ResolvedLinkResult(
-                    title = snapshot.pageTitle,
+                    title = effectiveTitle,
                     sourceDomain = "",
-                    pageUrl = snapshot.currentUrl,
+                    pageUrl = effectiveUrl,
                     noticeMessage = err.message ?: "Unable to resolve stream qualities."
                 )
             }
@@ -212,6 +275,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onStreamDetected(stream: DetectedStream) {
+        if (SnifferUrlMatcher.isSabrOrUmpEnvelopeUrl(stream.mediaUrl) ||
+            SnifferUrlMatcher.isSabrOrUmpMime(stream.mimeType)
+        ) {
+            return
+        }
         val existing = _pageStreams.value
         val newKey = SnifferUrlMatcher.canonicalMediaKey(stream.mediaUrl)
         if (existing.any { SnifferUrlMatcher.canonicalMediaKey(it.mediaUrl) == newKey }) return
@@ -243,7 +311,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         url: String,
         suggestedName: String? = null,
         segments: Int? = null,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        sourcePageUrl: String? = null
     ) {
         viewModelScope.launch {
             val preProbe = _probedSizes.value[url]
@@ -252,7 +321,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 customFileName = suggestedName,
                 requestedSegments = segments,
                 preProbed = preProbe,
-                requestHeaders = headers
+                requestHeaders = headers,
+                sourcePageUrl = sourcePageUrl ?: _currentUrl.value
             )
         }
     }
@@ -264,22 +334,57 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         extractAudioAfter: Boolean
     ) {
         viewModelScope.launch {
-            engine.enqueueResolvedVariant(
-                variant = variant,
-                title = title,
-                requestedSegments = segments,
-                extractAudioAfterDownload = extractAudioAfter
-            )
+            runCatching {
+                val safeVariant = if (variant.sourcePageUrl.isNullOrBlank()) {
+                    variant.copy(sourcePageUrl = _currentUrl.value)
+                } else variant
+                engine.enqueueResolvedVariant(
+                    variant = safeVariant,
+                    title = title,
+                    requestedSegments = segments,
+                    extractAudioAfterDownload = extractAudioAfter
+                )
+            }.onFailure { err ->
+                com.example.util.AppErrorHandler.record("Browser Enqueue", err)
+            }
         }
     }
 
     fun toggleDesktopUserAgent() {
+        _cleanSafariMode.value = false
         viewModelScope.launch {
             prefsRepo.setDesktopUserAgent(!uiState.value.desktopUserAgent)
         }
     }
 
+    fun toggleCleanSafariMode() {
+        _cleanSafariMode.value = !_cleanSafariMode.value
+    }
+
     fun clearPageStreams() {
         _pageStreams.value = emptyList()
+    }
+
+    companion object {
+        fun isSameMediaRoute(oldUrl: String, newUrl: String): Boolean {
+            val a = oldUrl.substringBefore('#').trim()
+            val b = newUrl.substringBefore('#').trim()
+            if (a.isBlank() || b.isBlank()) return false
+            if (a == b) return true
+            val ytA = com.example.data.feed.YouTubePublicStreamExtractor.extractYouTubeVideoId(a)
+            val ytB = com.example.data.feed.YouTubePublicStreamExtractor.extractYouTubeVideoId(b)
+            return ytA != null && ytA == ytB
+        }
+
+        private fun isRootLandingToWatchTransition(oldUrl: String, newUrl: String): Boolean {
+            return runCatching {
+                val oldUri = java.net.URI(oldUrl)
+                val newUri = java.net.URI(newUrl)
+                val sameHost = oldUri.host.equals(newUri.host, ignoreCase = true)
+                val oldIsRoot = oldUri.path.isNullOrBlank() || oldUri.path == "/"
+                val newYtId = com.example.data.feed.YouTubePublicStreamExtractor.extractYouTubeVideoId(newUrl)
+                sameHost && oldIsRoot && !newYtId.isNullOrBlank()
+            }.getOrDefault(false)
+        }
     }
 }

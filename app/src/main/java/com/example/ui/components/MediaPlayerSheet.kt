@@ -1,7 +1,16 @@
 package com.example.ui.components
 
+import android.annotation.SuppressLint
 import android.net.Uri
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
@@ -105,10 +114,14 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.SubcomposeAsyncImage
+import com.example.browser.DetectorAssetLoader
+import com.example.browser.GnMediaJsBridge
+import com.example.browser.SnifferUrlMatcher
 import com.example.data.feed.MediaDownloadOption
 import com.example.data.feed.ResolvedPlaybackMedia
 import com.example.media.GnPlayerFactory
 import com.example.media.PlaybackProgressStore
+import com.example.security.UrlSecurityValidator
 import com.example.ui.theme.gnColors
 import com.example.util.FormatUtils
 import kotlinx.coroutines.delay
@@ -152,6 +165,12 @@ fun MediaPlayerSheet(
         )
     }
     var activeIsAudio by remember(media.url) { mutableStateOf(media.isAudioOnly) }
+    var activeMimeType by remember(media.url) {
+        mutableStateOf(
+            (media.qualityOptions.firstOrNull { it.url == media.url } ?: media.qualityOptions.firstOrNull())?.mimeType
+                ?: media.mimeType
+        )
+    }
     var activeLabel by remember(media.url) { mutableStateOf(media.subtitle) }
 
     val failedUrls = remember(media.url) { mutableStateListOf<String>() }
@@ -191,7 +210,14 @@ fun MediaPlayerSheet(
     var videoHeight by remember { mutableIntStateOf(0) }
     var hasRenderedFirstFrame by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var useWebFallback by remember(media.url, media.preferWebFallback) {
+        mutableStateOf(media.preferWebFallback)
+    }
+    var fallbackWebView by remember(media.url) { mutableStateOf<WebView?>(null) }
+    var webIsPlaying by remember(media.url) { mutableStateOf(true) }
+    var capturedFallbackOption by remember(media.url) { mutableStateOf<MediaDownloadOption?>(null) }
     var resumePositionOnSwitch by remember { mutableLongStateOf(0L) }
+    val effectiveIsPlaying = if (useWebFallback) webIsPlaying else isPlaying
 
     val currentIndex = remember(playlist, media.url) {
         playlist.indexOfFirst { it.url == media.url }
@@ -261,21 +287,24 @@ fun MediaPlayerSheet(
                 if (fallback != null) {
                     selectedOption = fallback
                     activeIsAudio = fallback.isAudioOnly
+                    activeMimeType = fallback.mimeType
                     activeLabel = fallback.label
                     activeHeaders = fallback.headers.ifEmpty { media.headers }
                     activeAudioUrl = fallback.audioUrl
                     activeUrl = fallback.url
                     return
                 }
-                isBuffering = false
-                val httpCause = generateSequence<Throwable>(error) { it.cause }
-                    .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
-                    .firstOrNull()
-                errorMessage = if (httpCause != null) {
-                    "Stream blocked by host (HTTP ${httpCause.responseCode}). Try another quality or Web Browser."
-                } else {
-                    error.localizedMessage ?: "Playback error (${error.errorCodeName})"
+                val classified = com.example.util.AppErrorHandler.record("Media Player", error)
+                val webTarget = (media.sourcePageUrl ?: activeUrl).trim()
+                if (webTarget.startsWith("http://") || webTarget.startsWith("https://")) {
+                    isBuffering = false
+                    errorMessage = null
+                    useWebFallback = true
+                    exoPlayer.pause()
+                    return
                 }
+                isBuffering = false
+                errorMessage = classified.toCompactMessage()
             }
         }
         exoPlayer.addListener(listener)
@@ -286,7 +315,12 @@ fun MediaPlayerSheet(
         }
     }
 
-    LaunchedEffect(activeUrl, activeAudioUrl) {
+    LaunchedEffect(activeUrl, activeAudioUrl, useWebFallback) {
+        if (useWebFallback) {
+            exoPlayer.pause()
+            isBuffering = false
+            return@LaunchedEffect
+        }
         errorMessage = null
         isBuffering = true
         hasRenderedFirstFrame = false
@@ -300,7 +334,8 @@ fun MediaPlayerSheet(
             context = context,
             videoUrl = activeUrl,
             audioUrl = activeAudioUrl,
-            customHeaders = activeHeaders
+            customHeaders = activeHeaders,
+            mimeType = activeMimeType
         )
         exoPlayer.setMediaSource(source)
         exoPlayer.setPlaybackSpeed(SPEED_STEPS[speedIndex])
@@ -311,24 +346,53 @@ fun MediaPlayerSheet(
         exoPlayer.playWhenReady = true
     }
 
-    LaunchedEffect(exoPlayer, isPlaying) {
+    LaunchedEffect(exoPlayer, isPlaying, useWebFallback, fallbackWebView) {
         var tick = 0
         while (true) {
-            if (!isSeeking) {
-                currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
-                val dur = exoPlayer.duration
-                if (dur > 0L) durationMs = dur
-                if (isPlaying && tick % 8 == 0 && (currentPosMs > 0L || durationMs > 0L)) {
-                    PlaybackProgressStore.savePosition(context, media.url, currentPosMs, durationMs)
+            if (useWebFallback) {
+                val wv = fallbackWebView
+                if (wv != null && !isSeeking) {
+                    wv.evaluateJavascript(
+                        "(function(){var m=document.querySelector('video,audio');if(!m)return '';return Math.round((m.currentTime||0)*1000)+'|'+Math.round((m.duration||0)*1000)+'|'+(m.paused?'0':'1');})();"
+                    ) { raw ->
+                        val cleaned = raw?.trim()?.removeSurrounding("\"") ?: return@evaluateJavascript
+                        val parts = cleaned.split('|')
+                        if (parts.size == 3) {
+                            val pMs = parts[0].toLongOrNull()
+                            val dMs = parts[1].toLongOrNull()
+                            if (pMs != null && pMs >= 0L) currentPosMs = pMs
+                            if (dMs != null && dMs > 0L) durationMs = dMs
+                            webIsPlaying = parts[2] == "1"
+                        }
+                    }
                 }
-                tick++
+                delay(500L)
+            } else {
+                if (!isSeeking) {
+                    currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+                    val dur = exoPlayer.duration
+                    if (dur > 0L) durationMs = dur
+                    if (isPlaying && tick % 8 == 0 && (currentPosMs > 0L || durationMs > 0L)) {
+                        PlaybackProgressStore.savePosition(context, media.url, currentPosMs, durationMs)
+                    }
+                    tick++
+                }
+                delay(250L)
             }
-            delay(250L)
         }
     }
 
     fun seekBy(deltaMs: Long, label: String) {
+        if (useWebFallback) {
+            val deltaSec = deltaMs / 1000.0
+            fallbackWebView?.evaluateJavascript(
+                "document.querySelectorAll('video,audio').forEach(function(v){v.currentTime=Math.max(0,(v.currentTime||0)+($deltaSec));});",
+                null
+            )
+            seekFeedbackLabel = label
+            return
+        }
         val maxPos = if (durationMs > 0L) durationMs else Long.MAX_VALUE
         val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, maxPos)
         exoPlayer.seekTo(target)
@@ -336,8 +400,41 @@ fun MediaPlayerSheet(
         seekFeedbackLabel = label
     }
 
+    fun toggleMute() {
+        isMuted = !isMuted
+        exoPlayer.volume = if (isMuted) 0f else 1f
+        if (useWebFallback) {
+            fallbackWebView?.evaluateJavascript(
+                "document.querySelectorAll('video,audio').forEach(function(v){v.muted=${isMuted};});",
+                null
+            )
+        }
+    }
+
+    fun togglePlayPause() {
+        if (useWebFallback) {
+            val next = !webIsPlaying
+            webIsPlaying = next
+            val js = if (next) {
+                "document.querySelectorAll('video,audio').forEach(function(v){v.muted=${isMuted};var p=v.play();if(p&&p.catch)p.catch(function(){});});"
+            } else {
+                "document.querySelectorAll('video,audio').forEach(function(v){v.pause();});"
+            }
+            fallbackWebView?.evaluateJavascript(js, null)
+            return
+        }
+        if (exoPlayer.playbackState == Player.STATE_ENDED) {
+            exoPlayer.seekTo(0L)
+            exoPlayer.play()
+        } else if (isPlaying) {
+            exoPlayer.pause()
+        } else {
+            exoPlayer.play()
+        }
+    }
+
     val gn = MaterialTheme.gnColors
-    if (isFullscreen && !activeIsAudio) {
+    if (isFullscreen && !activeIsAudio && !useWebFallback) {
         Dialog(
             onDismissRequest = { if (!isLocked) isFullscreen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -572,7 +669,41 @@ fun MediaPlayerSheet(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                if (!activeIsAudio) {
+                if (useWebFallback) {
+                    val webTarget = remember(media.sourcePageUrl, activeUrl) {
+                        media.sourcePageUrl?.takeIf {
+                            it.startsWith("http://") || it.startsWith("https://")
+                        } ?: activeUrl
+                    }
+                    WebViewFallbackStage(
+                        targetUrl = webTarget,
+                        title = media.title,
+                        canRetryNative = media.qualityOptions.any {
+                            it.url.startsWith("http://") || it.url.startsWith("https://")
+                        },
+                        onWebViewReady = { fallbackWebView = it },
+                        onStreamCaptured = { opt ->
+                            if (capturedFallbackOption == null || opt.qualityRank > (capturedFallbackOption?.qualityRank ?: 0)) {
+                                capturedFallbackOption = opt
+                            }
+                        },
+                        onRetryNative = {
+                            failedUrls.clear()
+                            useWebFallback = false
+                            val firstDirect = media.qualityOptions.firstOrNull()
+                            if (firstDirect != null) {
+                                selectedOption = firstDirect
+                                activeIsAudio = firstDirect.isAudioOnly
+                                activeMimeType = firstDirect.mimeType
+                                activeLabel = firstDirect.label
+                                activeHeaders = firstDirect.headers.ifEmpty { media.headers }
+                                activeAudioUrl = firstDirect.audioUrl
+                                activeUrl = firstDirect.url
+                            }
+                        },
+                        onOpenInBrowser = onOpenInBrowser
+                    )
+                } else if (!activeIsAudio) {
                     if (!isFullscreen) {
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
@@ -669,7 +800,7 @@ fun MediaPlayerSheet(
                             color = if (isLocked) MaterialTheme.colorScheme.primary.copy(alpha = 0.90f) else gn.glassPlayerHud,
                             border = BorderStroke(1.dp, if (isLocked) Color.White.copy(alpha = 0.45f) else gn.glassBorderTop),
                             modifier = Modifier
-                                .size(38.dp)
+                                .size(48.dp)
                                 .testTag("player_lock_button")
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -691,7 +822,7 @@ fun MediaPlayerSheet(
                                 shape = CircleShape,
                                 color = gn.glassPlayerHud,
                                 border = BorderStroke(1.dp, gn.glassBorderTop),
-                                modifier = Modifier.size(38.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -708,7 +839,7 @@ fun MediaPlayerSheet(
                                 color = gn.glassPlayerHud,
                                 border = BorderStroke(1.dp, gn.glassBorderTop),
                                 modifier = Modifier
-                                    .size(38.dp)
+                                    .size(48.dp)
                                     .testTag("player_fullscreen_button")
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -723,10 +854,10 @@ fun MediaPlayerSheet(
                         }
                     }
                 } else {
-                    AudioVisualizerStage(isPlaying = isPlaying)
+                    AudioVisualizerStage(isPlaying = effectiveIsPlaying)
                 }
 
-                if (isBuffering && errorMessage == null) {
+                if (!useWebFallback && isBuffering && errorMessage == null) {
                     CircularProgressIndicator(
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(36.dp)
@@ -759,7 +890,8 @@ fun MediaPlayerSheet(
                                             context = context,
                                             videoUrl = activeUrl,
                                             audioUrl = activeAudioUrl,
-                                            customHeaders = activeHeaders
+                                            customHeaders = activeHeaders,
+                                            mimeType = activeMimeType
                                         )
                                         exoPlayer.setMediaSource(source)
                                         exoPlayer.prepare()
@@ -787,7 +919,7 @@ fun MediaPlayerSheet(
             // Frosted Glass Transport Control Deck
             TechnicalSurfaceCard(
                 modifier = Modifier.fillMaxWidth(),
-                highlighted = isPlaying
+                highlighted = effectiveIsPlaying
             ) {
                 Column(
                     modifier = Modifier
@@ -830,7 +962,17 @@ fun MediaPlayerSheet(
                     },
                     onValueChangeFinished = {
                         if (!isLocked && durationMs > 0L) {
-                            exoPlayer.seekTo((seekSliderPos * durationMs).toLong())
+                            val targetMs = (seekSliderPos * durationMs).toLong()
+                            if (useWebFallback) {
+                                val targetSec = targetMs / 1000.0
+                                fallbackWebView?.evaluateJavascript(
+                                    "document.querySelectorAll('video,audio').forEach(function(v){v.currentTime=${targetSec};});",
+                                    null
+                                )
+                                currentPosMs = targetMs
+                            } else {
+                                exoPlayer.seekTo(targetMs)
+                            }
                         }
                         isSeeking = false
                     },
@@ -876,10 +1018,7 @@ fun MediaPlayerSheet(
                     }
                 } else {
                     IconButton(
-                        onClick = {
-                            isMuted = !isMuted
-                            exoPlayer.volume = if (isMuted) 0f else 1f
-                        },
+                        onClick = { toggleMute() },
                         enabled = !isLocked,
                         modifier = Modifier.testTag("player_mute_button")
                     ) {
@@ -900,16 +1039,7 @@ fun MediaPlayerSheet(
                 }
 
                 FilledIconButton(
-                    onClick = {
-                        if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                            exoPlayer.seekTo(0L)
-                            exoPlayer.play()
-                        } else if (isPlaying) {
-                            exoPlayer.pause()
-                        } else {
-                            exoPlayer.play()
-                        }
-                    },
+                    onClick = { togglePlayPause() },
                     enabled = !isLocked,
                     colors = IconButtonDefaults.filledIconButtonColors(
                         containerColor = MaterialTheme.colorScheme.primary,
@@ -920,8 +1050,8 @@ fun MediaPlayerSheet(
                         .testTag("player_play_pause_button")
                 ) {
                     Icon(
-                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        imageVector = if (effectiveIsPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (effectiveIsPlaying) "Pause" else "Play",
                         modifier = Modifier.size(30.dp)
                     )
                 }
@@ -952,6 +1082,12 @@ fun MediaPlayerSheet(
                         onClick = {
                             isLooping = !isLooping
                             exoPlayer.repeatMode = if (isLooping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                            if (useWebFallback) {
+                                fallbackWebView?.evaluateJavascript(
+                                    "document.querySelectorAll('video,audio').forEach(function(v){v.loop=${isLooping};});",
+                                    null
+                                )
+                            }
                         },
                         enabled = !isLocked,
                         modifier = Modifier.testTag("player_loop_button")
@@ -980,7 +1116,14 @@ fun MediaPlayerSheet(
                         enabled = !isLocked,
                         onClick = {
                             speedIndex = (speedIndex + 1) % SPEED_STEPS.size
-                            exoPlayer.setPlaybackSpeed(SPEED_STEPS[speedIndex])
+                            val spd = SPEED_STEPS[speedIndex]
+                            exoPlayer.setPlaybackSpeed(spd)
+                            if (useWebFallback) {
+                                fallbackWebView?.evaluateJavascript(
+                                    "document.querySelectorAll('video,audio').forEach(function(v){v.playbackRate=${spd};});",
+                                    null
+                                )
+                            }
                         },
                         label = {
                             Text(
@@ -993,12 +1136,9 @@ fun MediaPlayerSheet(
 
                     if (playlist.size > 1 && onSelectPlaylistItem != null) {
                         IconButton(
-                            onClick = {
-                                isMuted = !isMuted
-                                exoPlayer.volume = if (isMuted) 0f else 1f
-                            },
+                            onClick = { toggleMute() },
                             enabled = !isLocked,
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 imageVector = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
@@ -1039,6 +1179,7 @@ fun MediaPlayerSheet(
                                             resumePositionOnSwitch = exoPlayer.currentPosition
                                             selectedOption = opt
                                             activeIsAudio = opt.isAudioOnly
+                                            activeMimeType = opt.mimeType
                                             activeLabel = opt.label
                                             activeHeaders = opt.headers.ifEmpty { media.headers }
                                             activeAudioUrl = opt.audioUrl
@@ -1053,7 +1194,7 @@ fun MediaPlayerSheet(
 
                 if (onDownloadOption != null) {
                     GradientActionButton(
-                        onClick = { if (!isLocked) onDownloadOption(selectedOption) },
+                        onClick = { if (!isLocked) onDownloadOption(capturedFallbackOption ?: selectedOption) },
                         modifier = Modifier
                             .height(48.dp)
                             .testTag("player_download_button")
@@ -1152,6 +1293,228 @@ private fun AudioVisualizerStage(isPlaying: Boolean) {
                     style = MaterialTheme.typography.labelSmall,
                     color = primary
                 )
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun WebViewFallbackStage(
+    targetUrl: String,
+    title: String,
+    canRetryNative: Boolean,
+    onWebViewReady: (WebView?) -> Unit = {},
+    onStreamCaptured: (MediaDownloadOption) -> Unit,
+    onRetryNative: () -> Unit,
+    onOpenInBrowser: ((String) -> Unit)?
+) {
+    val context = LocalContext.current
+    val gn = MaterialTheme.gnColors
+    val detectorScript = remember(context) {
+        DetectorAssetLoader.buildDetectorInjectionScript(context, showOverlay = false)
+    }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var isLoadingPage by remember(targetUrl) { mutableStateOf(true) }
+
+    DisposableEffect(targetUrl) {
+        onDispose {
+            onWebViewReady(null)
+            runCatching {
+                (webViewRef?.parent as? ViewGroup)?.removeView(webViewRef)
+                webViewRef?.removeJavascriptInterface("GnMediaBridge")
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+            }
+            webViewRef = null
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    webViewRef = this
+                    onWebViewReady(this)
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    @Suppress("DEPRECATION")
+                    settings.allowFileAccessFromFileURLs = false
+                    @Suppress("DEPRECATION")
+                    settings.allowUniversalAccessFromFileURLs = false
+                    settings.setGeolocationEnabled(false)
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    settings.userAgentString = WebSettings.getDefaultUserAgent(ctx)
+                    runCatching {
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    }
+                    addJavascriptInterface(
+                        GnMediaJsBridge(
+                            currentPageUrlProvider = { targetUrl },
+                            currentPageTitleProvider = { title },
+                            onMediaDetected = { detected ->
+                                val rank = SnifferUrlMatcher.inferHeight(detected.mediaUrl).takeIf { it > 0 } ?: 720
+                                onStreamCaptured(
+                                    MediaDownloadOption(
+                                        id = "web_${detected.mediaUrl.hashCode()}",
+                                        label = detected.qualityLabel,
+                                        formatTag = detected.mimeType,
+                                        url = detected.mediaUrl,
+                                        mimeType = detected.mimeType,
+                                        sizeBytes = -1L,
+                                        isAudioOnly = detected.mimeType.startsWith("audio/"),
+                                        qualityRank = rank,
+                                        headers = detected.requestHeaders,
+                                        sourcePageUrl = targetUrl
+                                    )
+                                )
+                            },
+                            onBlobPlayerDetected = {},
+                            defaultHeadersProvider = {
+                                mapOf("Referer" to targetUrl)
+                            }
+                        ),
+                        "GnMediaBridge"
+                    )
+                    webChromeClient = WebChromeClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val reqTarget = request?.url?.toString().orEmpty()
+                            if (!UrlSecurityValidator.isSafeExternalHttpUrlSyntaxOnly(reqTarget)) return true
+                            if (reqTarget.lowercase().contains("accounts.google.com")) return true
+                            return false
+                        }
+
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                            isLoadingPage = true
+                            view?.evaluateJavascript(detectorScript, null)
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val reqUrl = request?.url?.toString().orEmpty()
+                            if (!SnifferUrlMatcher.shouldIgnoreInterceptedRequest(request?.method, reqUrl) &&
+                                UrlSecurityValidator.isSafeExternalHttpUrlSyntaxOnly(reqUrl) &&
+                                SnifferUrlMatcher.isMediaCandidate(reqUrl)
+                            ) {
+                                val guessed = SnifferUrlMatcher.guessMime(reqUrl)
+                                val rank = SnifferUrlMatcher.inferHeight(reqUrl).takeIf { it > 0 } ?: 720
+                                val headers = request?.requestHeaders.orEmpty()
+                                onStreamCaptured(
+                                    MediaDownloadOption(
+                                        id = "net_${reqUrl.hashCode()}",
+                                        label = SnifferUrlMatcher.inferQualityLabel(reqUrl, guessed),
+                                        formatTag = guessed,
+                                        url = reqUrl,
+                                        mimeType = guessed,
+                                        sizeBytes = -1L,
+                                        isAudioOnly = guessed.startsWith("audio/"),
+                                        qualityRank = rank,
+                                        headers = headers,
+                                        sourcePageUrl = targetUrl
+                                    )
+                                )
+                            }
+                            return null
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            isLoadingPage = false
+                            view?.evaluateJavascript(detectorScript, null)
+                            view?.evaluateJavascript(SnifferUrlMatcher.PLAY_TO_CAPTURE_SCRIPT, null)
+                        }
+
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: RenderProcessGoneDetail?
+                        ): Boolean {
+                            webViewRef = null
+                            return true
+                        }
+                    }
+                    loadUrl(targetUrl)
+                }
+            }
+        )
+
+        if (isLoadingPage) {
+            CircularProgressIndicator(
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(32.dp)
+            )
+        }
+
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = gn.glassPlayerHud,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+        ) {
+            Text(
+                text = "BROWSER STREAM ENGINE",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (canRetryNative) {
+                Surface(
+                    onClick = onRetryNative,
+                    shape = RoundedCornerShape(8.dp),
+                    color = gn.glassPlayerHud,
+                    border = BorderStroke(1.dp, gn.glassBorderTop),
+                    modifier = Modifier.testTag("player_retry_native_button")
+                ) {
+                    Text(
+                        text = "Native",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+            if (onOpenInBrowser != null) {
+                Surface(
+                    onClick = { onOpenInBrowser(targetUrl) },
+                    shape = RoundedCornerShape(8.dp),
+                    color = gn.glassPlayerHud,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)),
+                    modifier = Modifier.testTag("player_open_browser_fallback_button")
+                ) {
+                    Text(
+                        text = "Browser",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
             }
         }
     }

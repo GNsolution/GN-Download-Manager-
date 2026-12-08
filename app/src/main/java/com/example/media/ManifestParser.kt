@@ -25,7 +25,8 @@ data class ResolvedMediaVariant(
     val bandwidthBps: Long = 0L,
     val sizeBytes: Long = -1L,
     val isAudioOnly: Boolean = false,
-    val headers: Map<String, String> = emptyMap()
+    val headers: Map<String, String> = emptyMap(),
+    val sourcePageUrl: String? = null
 )
 
 data class HlsMediaPlaylist(

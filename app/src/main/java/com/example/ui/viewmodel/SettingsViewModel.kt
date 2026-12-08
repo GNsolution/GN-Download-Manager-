@@ -8,17 +8,23 @@ import com.example.data.db.DownloadStatus
 import com.example.data.prefs.AppLanguage
 import com.example.data.prefs.EnginePreferences
 import com.example.data.prefs.ThemeMode
+import com.example.util.AppErrorHandler
+import com.example.util.AppErrorRecord
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SettingsUiState(
     val preferences: EnginePreferences = EnginePreferences(),
     val completedCount: Int = 0,
     val sniffedCount: Int = 0,
-    val availableStorageBytes: Long = 0L
+    val availableStorageBytes: Long = 0L,
+    val errorLogs: List<AppErrorRecord> = emptyList()
 )
 
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
@@ -30,19 +36,25 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val uiState: StateFlow<SettingsUiState> = combine(
         prefsRepo.preferences,
         repository.allTasks,
-        repository.recentSniffedMedia
-    ) { prefs, tasks, sniffed ->
+        repository.recentSniffedMedia,
+        AppErrorHandler.recentErrors
+    ) { prefs, tasks, sniffed, errors ->
+        val availableBytes = withContext(Dispatchers.IO) {
+            storageExporter.availableStorageBytes()
+        }
         SettingsUiState(
             preferences = prefs,
             completedCount = tasks.count { it.task.status == DownloadStatus.COMPLETED },
             sniffedCount = sniffed.size,
-            availableStorageBytes = storageExporter.availableStorageBytes()
+            availableStorageBytes = availableBytes,
+            errorLogs = errors
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = SettingsUiState(availableStorageBytes = storageExporter.availableStorageBytes())
-    )
+    }.flowOn(Dispatchers.IO)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = SettingsUiState()
+        )
 
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch { prefsRepo.setThemeMode(mode) }
@@ -94,5 +106,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun clearSniffedLog() {
         viewModelScope.launch { repository.clearSniffedMediaHistory() }
+    }
+
+    fun clearErrorLogs() {
+        AppErrorHandler.clearHistory()
+    }
+
+    fun formatErrorDiagnostics(): String {
+        return AppErrorHandler.formatDiagnosticsText()
     }
 }

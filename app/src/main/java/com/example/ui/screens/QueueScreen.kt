@@ -114,6 +114,7 @@ import com.example.ui.theme.gnColors
 import com.example.ui.viewmodel.QueueFilter
 import com.example.ui.viewmodel.QueueViewModel
 import com.example.ui.viewmodel.UrlProbeUiState
+import com.example.util.AppErrorHandler
 import com.example.util.FileIntentHelper
 import com.example.util.FormatUtils
 import kotlin.math.roundToInt
@@ -296,6 +297,49 @@ fun QueueScreen(
                     }
                 }
 
+                if (state.failedCount > 0) {
+                    item {
+                        TechnicalSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.WarningAmber,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.gnColors.warning,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "${state.failedCount} failed transfer${if (state.failedCount > 1) "s" else ""} ready to retry",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        requestNotificationsIfNeeded()
+                                        viewModel.retryAllFailed()
+                                    },
+                                    modifier = Modifier.testTag("retry_all_failed_button")
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Retry All")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (state.tasks.isEmpty()) {
                     item {
                         EmptyQueueCard(
@@ -308,13 +352,18 @@ fun QueueScreen(
                 } else {
                     if (activeOrPendingTasks.isNotEmpty()) {
                         items(activeOrPendingTasks, key = { "active_${it.task.id}" }) { item ->
+                            val sourcePage = item.task.sourcePageUrl?.takeIf {
+                                it.startsWith("http://") || it.startsWith("https://")
+                            }
                             DownloadTaskCard(
                                 item = item,
+                                engineModeLabel = state.engineModes[item.task.id],
                                 onPause = { viewModel.pauseTask(item.task.id) },
                                 onResume = {
                                     requestNotificationsIfNeeded()
                                     viewModel.resumeOrRetryTask(item.task.id)
                                 },
+                                onOpenInBrowser = sourcePage?.let { page -> { onOpenInBrowser(page) } },
                                 onDelete = { viewModel.deleteTask(item.task.id) }
                             )
                         }
@@ -464,7 +513,8 @@ fun QueueScreen(
                             qualityRank = if (v.isAudioOnly) 20 else v.height.coerceAtLeast(360),
                             audioUrl = v.audioUrl,
                             streamKind = v.streamKind,
-                            headers = v.headers
+                            headers = v.headers,
+                            sourcePageUrl = v.sourcePageUrl ?: resolvedQuality.pageUrl
                         )
                     }
                     val single = ResolvedPlaybackMedia(
@@ -802,7 +852,7 @@ private fun CompletedMediaMxListCard(
                         IconButton(
                             onClick = onExtractAudio,
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(48.dp)
                                 .testTag("extract_audio_${task.id}")
                         ) {
                             Icon(
@@ -816,7 +866,7 @@ private fun CompletedMediaMxListCard(
                     IconButton(
                         onClick = onOpenExternal,
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .testTag("open_task_${task.id}")
                     ) {
                         Icon(
@@ -829,7 +879,7 @@ private fun CompletedMediaMxListCard(
                     IconButton(
                         onClick = onShare,
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .testTag("share_task_${task.id}")
                     ) {
                         Icon(
@@ -842,7 +892,7 @@ private fun CompletedMediaMxListCard(
                     IconButton(
                         onClick = onDelete,
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .testTag("delete_task_${task.id}")
                     ) {
                         Icon(
@@ -908,7 +958,7 @@ private fun CompletedMediaMxGridCard(
                     Row {
                         IconButton(
                             onClick = onShare,
-                            modifier = Modifier.size(34.dp)
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 Icons.Default.Share,
@@ -919,7 +969,7 @@ private fun CompletedMediaMxGridCard(
                         }
                         IconButton(
                             onClick = onDelete,
-                            modifier = Modifier.size(34.dp)
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 Icons.Default.DeleteOutline,
@@ -977,8 +1027,10 @@ private fun EmptyQueueCard(onAddClick: () -> Unit) {
 @Composable
 private fun DownloadTaskCard(
     item: DownloadTaskWithSegments,
+    engineModeLabel: String? = null,
     onPause: () -> Unit,
     onResume: () -> Unit,
+    onOpenInBrowser: (() -> Unit)? = null,
     onDelete: () -> Unit
 ) {
     val task = item.task
@@ -1063,23 +1115,115 @@ private fun DownloadTaskCard(
                         DownloadTaskMode.DIRECT -> "${task.segmentCount} SEG${if (task.segmentCount > 1) "S" else ""} • ${if (task.supportsRange) "RANGE" else "SINGLE"}"
                     }
                 }
-                Text(
-                    text = telemetryRight,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (task.status == DownloadStatus.ACTIVE) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                val displayEngineLabel = engineModeLabel?.takeIf { it.isNotBlank() }
+                    ?: if (task.status == DownloadStatus.ACTIVE) stringResource(R.string.engine_native_badge) else null
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (displayEngineLabel != null) {
+                        val isBridge = displayEngineLabel.contains("CHROMIUM", ignoreCase = true) ||
+                            displayEngineLabel.contains("BRIDGE", ignoreCase = true)
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (isBridge) {
+                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isBridge) {
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                }
+                            ),
+                            modifier = Modifier.testTag("engine_mode_badge_${task.id}")
+                        ) {
+                            Text(
+                                text = displayEngineLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isBridge) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
-                )
+                    Text(
+                        text = telemetryRight,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (task.status == DownloadStatus.ACTIVE) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
             }
 
             if (!task.errorMessage.isNullOrBlank()) {
-                Text(
-                    text = task.errorMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.gnColors.danger
-                )
+                val classified = remember(task.errorMessage) {
+                    AppErrorHandler.classify(rawMessage = task.errorMessage)
+                }
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.gnColors.danger.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, MaterialTheme.gnColors.danger.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.gnColors.danger,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = classified.title,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.gnColors.danger
+                            )
+                        }
+                        Text(
+                            text = classified.suggestion,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (task.status == DownloadStatus.FAILED) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    onClick = onResume,
+                                    modifier = Modifier.testTag("retry_error_task_${task.id}")
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Retry")
+                                }
+                                if (onOpenInBrowser != null) {
+                                    TextButton(
+                                        onClick = onOpenInBrowser,
+                                        modifier = Modifier.testTag("recapture_task_${task.id}")
+                                    ) {
+                                        Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Re-capture")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Row(

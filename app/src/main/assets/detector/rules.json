@@ -1,0 +1,125 @@
+{
+  "version": 2,
+  "description": "GN Downloader multi-platform HTML5/MSE/HLS/DASH video detection & transfer rules",
+  "platforms": [
+    {
+      "id": "youtube",
+      "hosts": ["youtube.com", "m.youtube.com", "youtu.be", "googlevideo.com"],
+      "streamPatterns": [
+        "googlevideo\\.com\\/videoplayback\\?[^\"']*(?:itag=\\d+|mime(?:_type)?=(?:video|audio))",
+        "\\/videoplayback\\?[^\"']*itag=\\d+"
+      ],
+      "playerGlobals": ["ytInitialPlayerResponse", "ytplayer.config"],
+      "dismissSelectors": [
+        "ytd-consent-bump-v2-lightbox",
+        "ytm-consent-bump-v2-renderer",
+        "ytm-mealbar-promo-renderer",
+        "tp-yt-iron-overlay-backdrop",
+        "#consent-bump",
+        ".upsell-dialog-lightbox"
+      ],
+      "preferChromiumBridgeOn403": true,
+      "supportsQueryRangeParam": true,
+      "stripCookiesOnSignedCdn": true,
+      "cleanHlsUserAgent": "Safari_iOS"
+    },
+    {
+      "id": "tiktok",
+      "hosts": ["tiktok.com", "tiktokcdn.com"],
+      "streamPatterns": [
+        "tiktokcdn\\.com\\/[^\"']*\\.(mp4|m3u8)",
+        "mime_type=video_mp4"
+      ],
+      "jsonScriptSelectors": [
+        "script#__UNIVERSAL_DATA_FOR_REHYDRATION__",
+        "script#SIGI_STATE"
+      ],
+      "preferChromiumBridgeOn403": true,
+      "supportsQueryRangeParam": false,
+      "stripCookiesOnSignedCdn": false
+    },
+    {
+      "id": "instagram",
+      "hosts": ["instagram.com", "cdninstagram.com"],
+      "streamPatterns": [
+        "cdninstagram\\.com\\/[^\"']*\\.(mp4|m3u8)"
+      ],
+      "preferChromiumBridgeOn403": true,
+      "supportsQueryRangeParam": false,
+      "stripCookiesOnSignedCdn": false
+    },
+    {
+      "id": "x_twitter",
+      "hosts": ["x.com", "twitter.com", "twimg.com"],
+      "streamPatterns": [
+        "video\\.twimg\\.com\\/[^\"']*\\.(mp4|m3u8)"
+      ],
+      "preferChromiumBridgeOn403": true,
+      "supportsQueryRangeParam": false,
+      "stripCookiesOnSignedCdn": false
+    },
+    {
+      "id": "facebook",
+      "hosts": ["facebook.com", "m.facebook.com", "fbcdn.net"],
+      "streamPatterns": [
+        "fbcdn\\.net\\/[^\"']*\\.(mp4|m3u8)"
+      ],
+      "preferChromiumBridgeOn403": true,
+      "supportsQueryRangeParam": false,
+      "stripCookiesOnSignedCdn": false
+    },
+    {
+      "id": "dailymotion",
+      "hosts": ["dailymotion.com", "dmcdn.net"],
+      "streamPatterns": [
+        "dailymotion\\.com\\/cdn\\/manifest\\/video\\/",
+        "dmcdn\\.net\\/[^\"']*\\.(m3u8|mp4)"
+      ],
+      "preferChromiumBridgeOn403": true,
+      "supportsQueryRangeParam": false,
+      "stripCookiesOnSignedCdn": false
+    },
+    {
+      "id": "vimeo",
+      "hosts": ["vimeo.com", "vimeocdn.com"],
+      "streamPatterns": [
+        "vimeocdn\\.com\\/[^\"']*\\.(mp4|m3u8|mpd)"
+      ],
+      "preferChromiumBridgeOn403": true,
+      "supportsQueryRangeParam": false,
+      "stripCookiesOnSignedCdn": false
+    },
+    {
+      "id": "reddit",
+      "hosts": ["reddit.com", "v.redd.it"],
+      "streamPatterns": [
+        "v\\.redd\\.it\\/[^\"']*\\.(mp4|m3u8|mpd)"
+      ],
+      "preferChromiumBridgeOn403": false,
+      "supportsQueryRangeParam": false,
+      "stripCookiesOnSignedCdn": false
+    },
+    {
+      "id": "archive_open",
+      "hosts": ["archive.org", "wikimedia.org"],
+      "streamPatterns": [
+        "archive\\.org\\/download\\/[^\"']*\\.(mp4|webm|mp3|m4a|ogg)",
+        "upload\\.wikimedia\\.org\\/[^\"']*\\.(mp4|webm|ogv|ogg)"
+      ],
+      "preferChromiumBridgeOn403": true,
+      "supportsQueryRangeParam": false,
+      "stripCookiesOnSignedCdn": false
+    }
+  ],
+  "generic": {
+    "mediaExtensions": ["mp4", "m4v", "webm", "mkv", "mov", "3gp", "m4a", "aac", "mp3", "ogg", "opus", "flac", "wav", "m3u8", "mpd"],
+    "metaSelectors": [
+      "meta[property=\"og:video\"]",
+      "meta[property=\"og:video:url\"]",
+      "meta[property=\"og:video:secure_url\"]",
+      "meta[property=\"og:audio\"]",
+      "meta[name=\"twitter:player:stream\"]"
+    ],
+    "videoAttributes": ["src", "currentSrc", "data-src", "data-video-src", "data-url", "data-hd-src", "data-sd-src"]
+  }
+}
